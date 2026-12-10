@@ -4211,10 +4211,15 @@ mod tests {
             .expect("create manager");
         let mut rx = mgr.subscribe_events();
 
+        #[cfg(windows)]
+        let test_shell = "cmd.exe".to_string();
+        #[cfg(not(windows))]
+        let test_shell = "/bin/sh".to_string();
+
         let created = mgr
             .handle_request(ClientRequest::CreateSession {
                 cwd: Some(tmp.to_string_lossy().into_owned()),
-                shell: Some("/bin/sh".to_string()),
+                shell: Some(test_shell),
                 incognito: false,
                 cols: 80,
                 rows: 24,
@@ -4291,10 +4296,15 @@ mod tests {
             .await
             .expect("create manager");
 
+        #[cfg(windows)]
+        let test_shell = "cmd.exe".to_string();
+        #[cfg(not(windows))]
+        let test_shell = "/bin/sh".to_string();
+
         let created = mgr
             .handle_request(ClientRequest::CreateSession {
                 cwd: Some(tmp.to_string_lossy().into_owned()),
-                shell: Some("/bin/sh".to_string()),
+                shell: Some(test_shell),
                 incognito: false,
                 cols: 80,
                 rows: 24,
