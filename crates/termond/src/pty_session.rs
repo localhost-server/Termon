@@ -463,10 +463,8 @@ impl PtyStreamTracker {
                 0x03 | 0x15 => {
                     self.current_input_line.clear();
                 }
-                0x20..=0x7e => {
-                    if self.current_input_line.len() < 4096 {
-                        self.current_input_line.push(byte as char);
-                    }
+                0x20..=0x7e if self.current_input_line.len() < 4096 => {
+                    self.current_input_line.push(byte as char);
                 }
                 _ => {}
             }

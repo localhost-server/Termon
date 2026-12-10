@@ -820,10 +820,8 @@ impl SessionManager {
         };
 
         match &response {
-            DaemonResponse::SessionCreated { session } => {
-                if !session.incognito {
-                    self.emit_event(DaemonEvent::HistoryChanged);
-                }
+            DaemonResponse::SessionCreated { session } if !session.incognito => {
+                self.emit_event(DaemonEvent::HistoryChanged);
             }
             DaemonResponse::PaneSplit { .. } => {
                 self.emit_event(DaemonEvent::HistoryChanged);
@@ -844,10 +842,10 @@ impl SessionManager {
                 self.emit_event(DaemonEvent::HistoryChanged);
             }
             DaemonResponse::UndoRestored { sessions, .. }
-            | DaemonResponse::SessionsRestored { sessions } => {
-                if !sessions.is_empty() {
-                    self.emit_event(DaemonEvent::HistoryChanged);
-                }
+            | DaemonResponse::SessionsRestored { sessions }
+                if !sessions.is_empty() =>
+            {
+                self.emit_event(DaemonEvent::HistoryChanged);
             }
             DaemonResponse::Ack if is_history_ack_mutation => {
                 self.emit_event(DaemonEvent::HistoryChanged);

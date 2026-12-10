@@ -175,13 +175,11 @@ impl OscParser {
                         self.reset_csi();
                         self.state = ParserState::Normal;
                     }
-                    0x20..=0x3f => {
-                        if !self.csi_overflow {
-                            if self.csi_buf.len() < MAX_CSI_BYTES {
-                                self.csi_buf.push(byte);
-                            } else {
-                                self.csi_overflow = true;
-                            }
+                    0x20..=0x3f if !self.csi_overflow => {
+                        if self.csi_buf.len() < MAX_CSI_BYTES {
+                            self.csi_buf.push(byte);
+                        } else {
+                            self.csi_overflow = true;
                         }
                     }
                     _ => {

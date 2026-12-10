@@ -1,5 +1,6 @@
 # Termon
 
+[![CI](https://github.com/localhost-server/Termon/actions/workflows/ci.yml/badge.svg)](https://github.com/localhost-server/Termon/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3%20%2B%20Commercial-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-informational.svg)](#cross-platform-notes)
 [![Privacy](https://img.shields.io/badge/Telemetry-Zero%20%2F%20100%25%20Offline-brightgreen.svg)](#features)
