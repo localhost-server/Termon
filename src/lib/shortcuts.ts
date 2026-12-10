@@ -29,6 +29,9 @@ export type ShortcutAction =
   | { type: "Copy" }
   | { type: "Paste" }
   | { type: "FindInPane" }
+  | { type: "ZoomIn" }
+  | { type: "ZoomOut" }
+  | { type: "ZoomReset" }
   | { type: "PtySequence"; data: string };
 
 const ARROW_TO_DIRECTION: Record<string, FocusDirection> = {
@@ -119,6 +122,19 @@ export function resolveShortcut(
   if (mod && !e.altKey && !e.shiftKey && key === ",") {
     if (!(altScreen && altPassthrough && !isMac)) {
       return { type: "OpenSettings" };
+    }
+  }
+
+  // 4c. Terminal font zoom: Mod++ / Mod+= (zoom in), Mod+- (zoom out), Mod+0 (reset)
+  if (mod && !e.altKey) {
+    if (key === "+" || key === "=") {
+      return { type: "ZoomIn" };
+    }
+    if (key === "-" || key === "_") {
+      return { type: "ZoomOut" };
+    }
+    if (!e.shiftKey && key === "0") {
+      return { type: "ZoomReset" };
     }
   }
 

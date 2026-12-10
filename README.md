@@ -112,7 +112,8 @@ Termon uses one clean, unified Chrome-style keymap everywhere (also viewable any
 | Split Vertically (Left / Right) | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Split Horizontally (Top / Bottom) | `Ctrl+Shift+O` | `Cmd+Shift+O` |
 | Focus Adjacent Pane | `Alt+Arrows` | `Cmd+Alt+Arrows` / `Alt+Up/Down` |
-| Zoom / Unzoom Pane | `Ctrl+Shift+X` | `Cmd+Shift+X` |
+| Maximize / Restore Split Pane | `Ctrl+Shift+X` | `Cmd+Shift+X` |
+| Zoom Terminal Text In / Out / Reset | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | `Cmd++` / `Cmd+-` / `Cmd+0` |
 | Session History Explorer | `Ctrl+H` | `Cmd+H` / `Cmd+Y` |
 | Toggle Command Log Sidebar | `Ctrl+Shift+L` | `Cmd+Shift+L` |
 | Find in Active Pane | `Ctrl+Shift+F` | `Cmd+Shift+F` |

@@ -473,4 +473,63 @@ describe("resolveShortcut", () => {
       ).toEqual({ type: "ClosePane" });
     });
   });
+
+  describe("Terminal text zoom shortcuts", () => {
+    it("resolves Ctrl++ / Ctrl+=, Ctrl+-, and Ctrl+0 on Linux/Windows", () => {
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "=", ctrlKey: true }), "browser", false, false, false, false),
+      ).toEqual({ type: "ZoomIn" });
+      expect(
+        resolveShortcut(
+          makeKeyEvent({ key: "+", ctrlKey: true, shiftKey: true }),
+          "browser",
+          false,
+          false,
+          false,
+          false,
+        ),
+      ).toEqual({ type: "ZoomIn" });
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "+", ctrlKey: true }), "browser", false, false, false, false),
+      ).toEqual({ type: "ZoomIn" });
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "-", ctrlKey: true }), "browser", false, false, false, false),
+      ).toEqual({ type: "ZoomOut" });
+      expect(
+        resolveShortcut(
+          makeKeyEvent({ key: "_", ctrlKey: true, shiftKey: true }),
+          "browser",
+          false,
+          false,
+          false,
+          false,
+        ),
+      ).toEqual({ type: "ZoomOut" });
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "0", ctrlKey: true }), "browser", false, false, false, false),
+      ).toEqual({ type: "ZoomReset" });
+      expect(
+        resolveShortcut(
+          makeKeyEvent({ key: "0", ctrlKey: true, shiftKey: true }),
+          "browser",
+          false,
+          false,
+          false,
+          false,
+        ),
+      ).toBeNull();
+    });
+
+    it("resolves Cmd++ / Cmd+=, Cmd+-, and Cmd+0 on macOS", () => {
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "=", metaKey: true }), "browser", false, false, false, true),
+      ).toEqual({ type: "ZoomIn" });
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "-", metaKey: true }), "browser", false, false, false, true),
+      ).toEqual({ type: "ZoomOut" });
+      expect(
+        resolveShortcut(makeKeyEvent({ key: "0", metaKey: true }), "browser", false, false, false, true),
+      ).toEqual({ type: "ZoomReset" });
+    });
+  });
 });

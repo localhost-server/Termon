@@ -57,7 +57,12 @@ import {
   getLeafPaneIds,
 } from "./lib/layoutUtils";
 import { resolveShortcut, type ShortcutAction } from "./lib/shortcuts";
-import { applyThemeToDocument, DEFAULT_THEME_CONFIG, resolveTheme } from "./lib/themes";
+import {
+  applyThemeToDocument,
+  DEFAULT_THEME_CONFIG,
+  normalizeThemeConfig,
+  resolveTheme,
+} from "./lib/themes";
 
 // ---------------------------------------------------------------------------
 // Local workspace state models
@@ -2224,6 +2229,40 @@ export function App() {
     [activateTabById],
   );
 
+  const fontZoomSeqRef = useRef(0);
+
+  const handleAdjustFontSize = useCallback((delta: number | "reset") => {
+    const current = configRef.current;
+    const currentTheme = normalizeThemeConfig(current.theme);
+    const nextSize =
+      delta === "reset"
+        ? DEFAULT_THEME_CONFIG.font_size
+        : Math.max(10, Math.min(28, currentTheme.font_size + delta));
+    if (nextSize === currentTheme.font_size) return;
+
+    const nextConfig: Config = {
+      ...current,
+      theme: {
+        ...currentTheme,
+        font_size: nextSize,
+      },
+    };
+    const seq = ++fontZoomSeqRef.current;
+    configRef.current = nextConfig;
+    setConfig(nextConfig);
+    void ipc
+      .updateConfig(nextConfig)
+      .then((saved) => {
+        if (seq === fontZoomSeqRef.current) {
+          configRef.current = saved;
+          setConfig(saved);
+        }
+      })
+      .catch(() => {
+        // Keep optimistic font size if daemon rejects transiently
+      });
+  }, []);
+
   // -------------------------------------------------------------------------
   // Unified ShortcutAction dispatcher
   // -------------------------------------------------------------------------
@@ -2323,6 +2362,15 @@ export function App() {
             }, 0);
           }
           break;
+        case "ZoomIn":
+          handleAdjustFontSize(1);
+          break;
+        case "ZoomOut":
+          handleAdjustFontSize(-1);
+          break;
+        case "ZoomReset":
+          handleAdjustFontSize("reset");
+          break;
         case "PtySequence":
           if (targetPaneId) {
             void ipc.ptyWrite(targetPaneId, action.data).catch(() => {});
@@ -2332,6 +2380,7 @@ export function App() {
     },
     [
       getActiveSession,
+      handleAdjustFontSize,
       handleCloseHistoryTab,
       handleClosePane,
       handleCloseSettingsTab,

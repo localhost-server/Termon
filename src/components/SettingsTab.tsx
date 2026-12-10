@@ -1101,7 +1101,19 @@ export function SettingsTab({
                       action: "Focus Adjacent Pane",
                       keys: isMac ? "⌘+Alt+Arrows" : "Alt+Arrows",
                     },
-                    { action: "Zoom / Unzoom Active Pane", keys: `${mod}+Shift+X` },
+                    {
+                      action: "Maximize / Restore Split Pane",
+                      keys: `${mod}+Shift+X`,
+                      note: "Expands the focused split pane to full width (requires 2+ splits)",
+                    },
+                  ],
+                },
+                {
+                  title: "Text Zoom",
+                  rows: [
+                    { action: "Zoom Terminal Text In", keys: `${mod}++ / ${mod}+=` },
+                    { action: "Zoom Terminal Text Out", keys: `${mod}+-` },
+                    { action: "Reset Terminal Text Zoom", keys: `${mod}+0` },
                   ],
                 },
                 {
