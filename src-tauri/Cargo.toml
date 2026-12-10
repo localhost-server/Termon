@@ -1,0 +1,36 @@
+[package]
+name = "termon-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "termon_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "termon"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+interprocess = { version = "2.4", features = ["tokio"] }
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+termon-core = { path = "../crates/termon-core" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

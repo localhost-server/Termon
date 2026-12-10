@@ -1,0 +1,1184 @@
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use termon_core::capture::decompress_bytes;
+use termon_core::db::{ClosedKind, HistoryFilter, PaneState, Store};
+use termon_core::layout::{active_pane_ids, LayoutNode, SplitDirection};
+use termon_core::protocol::{
+    encode_client_message, encode_frame, try_decode_frame, ClientMessage, ClientRequest,
+    DaemonEvent, DaemonMessage, DaemonResponse, Frame,
+};
+use termond::server::{connect_ipc, DaemonServer, ShutdownHandle};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, Mutex};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        fn make_writable_recursive(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+                        make_writable_recursive(&path);
+                    } else {
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+                    }
+                }
+            }
+        }
+        make_writable_recursive(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct PidGuard {
+    pids: Vec<i32>,
+}
+
+impl PidGuard {
+    fn new() -> Self {
+        Self { pids: Vec::new() }
+    }
+
+    fn track(&mut self, pid: i32) {
+        if pid > 1 {
+            self.pids.push(pid);
+        }
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        for &pid in &self.pids {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn is_pid_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(close_idx) = stat.rfind(')') {
+            let state = stat[close_idx + 1..].trim_start().chars().next();
+            if state == Some('Z') {
+                return false;
+            }
+        }
+        return true;
+    }
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+type PtyOutputLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+struct TestClient {
+    stream: Arc<interprocess::local_socket::tokio::Stream>,
+    next_request_id: u64,
+    responses_rx: mpsc::UnboundedReceiver<(u64, DaemonResponse)>,
+    events_rx: mpsc::UnboundedReceiver<DaemonEvent>,
+    pty_output: PtyOutputLog,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestClient {
+    async fn connect(endpoint: &str) -> Self {
+        let stream = Arc::new(connect_ipc(endpoint).await.expect("connect to daemon IPC"));
+        let (responses_tx, responses_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let pty_output = Arc::new(Mutex::new(Vec::new()));
+
+        let read_stream = Arc::clone(&stream);
+        let read_pty = Arc::clone(&pty_output);
+        let reader_task = tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(16 * 1024);
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = match (&*read_stream).read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                loop {
+                    match try_decode_frame(&buf) {
+                        Ok(Some((frame, consumed))) => {
+                            buf.drain(..consumed);
+                            match frame {
+                                Frame::Control(_) => {
+                                    if let Ok(msg) = frame.decode_daemon_message() {
+                                        match msg {
+                                            DaemonMessage::Response { request_id, result } => {
+                                                let _ = responses_tx.send((request_id, result));
+                                            }
+                                            DaemonMessage::Event(ev) => {
+                                                let _ = events_tx.send(ev);
+                                            }
+                                        }
+                                    }
+                                }
+                                Frame::PtyData { pane_id, data } => {
+                                    read_pty.lock().await.push((pane_id, data));
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+
+        Self {
+            stream,
+            next_request_id: 1,
+            responses_rx,
+            events_rx,
+            pty_output,
+            reader_task,
+        }
+    }
+
+    async fn request(&mut self, req: ClientRequest) -> DaemonResponse {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        let wire = encode_client_message(&ClientMessage::new(id, req)).expect("encode request");
+        (&*self.stream)
+            .write_all(&wire)
+            .await
+            .expect("write control frame");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some((resp_id, resp)) = self.responses_rx.recv().await {
+                if resp_id == id {
+                    return resp;
+                }
+            }
+            panic!("IPC connection closed while waiting for response {id}");
+        })
+        .await
+        .expect("timed out waiting for daemon response")
+    }
+
+    async fn send_pty(&self, pane_id: &str, data: &[u8]) {
+        let frame = Frame::PtyData {
+            pane_id: pane_id.to_string(),
+            data: data.to_vec(),
+        };
+        let wire = encode_frame(&frame).expect("encode pty frame");
+        (&*self.stream)
+            .write_all(&wire)
+            .await
+            .expect("write pty frame");
+    }
+
+    async fn pty_text(&self, pane_id: &str) -> String {
+        let guard = self.pty_output.lock().await;
+        let mut bytes = Vec::new();
+        for (pid, chunk) in guard.iter() {
+            if pid == pane_id {
+                bytes.extend_from_slice(chunk);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    async fn wait_for_pty_contains(&self, pane_id: &str, needle: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = self.pty_text(pane_id).await;
+            if text.contains(needle) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pane {pane_id} output to contain `{needle:?}`; captured: {text:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_for_event<F>(&mut self, timeout: Duration, mut pred: F) -> DaemonEvent
+    where
+        F: FnMut(&DaemonEvent) -> bool,
+    {
+        tokio::time::timeout(timeout, async {
+            while let Some(ev) = self.events_rx.recv().await {
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+            panic!("event stream closed before matching event arrived");
+        })
+        .await
+        .expect("timed out waiting for daemon event")
+    }
+}
+
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+struct SocketFileGuard(PathBuf);
+
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct TestDaemon {
+    _dir: TempDirGuard,
+    _socket_guard: SocketFileGuard,
+    endpoint: String,
+    db_path: PathBuf,
+    shutdown: ShutdownHandle,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl TestDaemon {
+    async fn start(prefix: &str) -> Self {
+        let dir = TempDirGuard::new(prefix);
+        // Keep Unix domain socket path short (< 104-byte SUN_LEN limit on macOS).
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let socket_path = PathBuf::from(format!("/tmp/tm-{short_id}.sock"));
+        let endpoint = socket_path.to_string_lossy().into_owned();
+        let socket_guard = SocketFileGuard(socket_path);
+        let db_path = dir.path().join("termon.db");
+        let config_path = dir.path().join("config.toml");
+
+        let server = DaemonServer::bind(&endpoint, &db_path, &config_path)
+            .await
+            .expect("bind test DaemonServer");
+        let shutdown = server.shutdown_handle();
+        let server_task = tokio::spawn(async move {
+            server.run().await.expect("DaemonServer exited with error");
+        });
+
+        Self {
+            _dir: dir,
+            _socket_guard: socket_guard,
+            endpoint,
+            db_path,
+            shutdown,
+            server_task,
+        }
+    }
+
+    async fn stop(self) {
+        self.shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), self.server_task)
+            .await
+            .expect("timed out waiting for daemon shutdown")
+            .expect("daemon task panicked");
+    }
+}
+
+async fn wait_for_prompt_ready(client: &TestClient, pane_id: &str) {
+    client
+        .wait_for_pty_contains(pane_id, "\x1b]133;B\x07", Duration::from_secs(10))
+        .await;
+}
+
+#[tokio::test]
+async fn tracks_folder_visits_commands_and_bounded_output() {
+    let daemon = TestDaemon::start("termon-e2e-track").await;
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    let resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 120,
+            rows: 30,
+        })
+        .await;
+
+    let (session_id, pane_id) = match resp {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane_id).await;
+
+    client
+        .send_pty(&pane_id, b"cd /tmp && echo hello_termon\n")
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let DaemonResponse::SessionInspection {
+            inspection: Some(insp),
+        } = client
+            .request(ClientRequest::InspectSession {
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            let has_tmp = insp
+                .folder_visits
+                .iter()
+                .any(|fv| fv.path == "/tmp" || fv.path == "/private/tmp");
+            let found_cmd = insp.commands.iter().find(|cmd| {
+                cmd.command_text.contains("echo hello_termon") && cmd.ended_at.is_some()
+            });
+            if has_tmp {
+                if let Some(cmd) = found_cmd {
+                    assert_eq!(cmd.exit_code, Some(0));
+                    assert!(!cmd.output_truncated);
+                    let raw = decompress_bytes(
+                        cmd.output_blob
+                            .as_deref()
+                            .expect("expected compressed output_blob"),
+                    )
+                    .expect("decompress output");
+                    let text = String::from_utf8_lossy(&raw);
+                    assert!(
+                        text.contains("hello_termon"),
+                        "expected captured output to contain `hello_termon`, got: {text:?}"
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for /tmp visit and echo command persistence"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Flood >100 KB and verify output_truncated == 1.
+    client
+        .send_pty(&pane_id, b"python3 -c 'print(\"X\"*120000)'\n")
+        .await;
+
+    let flood_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let DaemonResponse::SessionInspection {
+            inspection: Some(insp),
+        } = client
+            .request(ClientRequest::InspectSession {
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            if let Some(flood_cmd) = insp
+                .commands
+                .iter()
+                .find(|cmd| cmd.command_text.contains("python3") && cmd.ended_at.is_some())
+            {
+                assert_eq!(flood_cmd.exit_code, Some(0));
+                assert!(
+                    flood_cmd.output_truncated,
+                    "expected flood command output_truncated == true"
+                );
+                let raw = decompress_bytes(
+                    flood_cmd
+                        .output_blob
+                        .as_deref()
+                        .expect("expected flood output_blob"),
+                )
+                .expect("decompress flood output");
+                let text = String::from_utf8_lossy(&raw);
+                assert!(
+                    text.contains("bytes truncated"),
+                    "expected truncation marker in bounded output"
+                );
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < flood_deadline,
+            "timed out waiting for >100KB flood command completion"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn incognito_session_writes_zero_rows_to_sqlite() {
+    let daemon = TestDaemon::start("termon-e2e-incognito").await;
+    let db_path = daemon.db_path.clone();
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    let resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some("/tmp".to_string()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: true,
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+
+    let (session_id, pane_id) = match resp {
+        DaemonResponse::SessionCreated { session } => {
+            assert!(session.incognito);
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane_id).await;
+
+    // Run two commands in incognito mode and verify they receive distinct negative command IDs
+    // (so the live Command Log sidebar does not overwrite earlier commands) while persisting zero SQLite rows.
+    client
+        .send_pty(&pane_id, b"echo incognito_secret_marker\n")
+        .await;
+    let first_started_id = match client
+        .wait_for_event(Duration::from_secs(10), |ev| {
+            matches!(
+                ev,
+                DaemonEvent::CommandStarted { pane_id: p, command, .. }
+                if p == &pane_id && command.command_text.contains("incognito_secret_marker")
+            )
+        })
+        .await
+    {
+        DaemonEvent::CommandStarted { command, .. } => command.id,
+        _ => unreachable!(),
+    };
+    assert!(
+        first_started_id < 0,
+        "incognito command ID must be negative, got {first_started_id}"
+    );
+    let first_finished_id = match client
+        .wait_for_event(
+            Duration::from_secs(10),
+            |ev| matches!(ev, DaemonEvent::CommandFinished { pane_id: p, .. } if p == &pane_id),
+        )
+        .await
+    {
+        DaemonEvent::CommandFinished { command_id, .. } => command_id,
+        _ => unreachable!(),
+    };
+    assert_eq!(first_finished_id, first_started_id);
+
+    client
+        .send_pty(&pane_id, b"echo incognito_second_marker\n")
+        .await;
+    let second_started_id = match client
+        .wait_for_event(Duration::from_secs(10), |ev| {
+            matches!(
+                ev,
+                DaemonEvent::CommandStarted { pane_id: p, command, .. }
+                if p == &pane_id && command.command_text.contains("incognito_second_marker")
+            )
+        })
+        .await
+    {
+        DaemonEvent::CommandStarted { command, .. } => command.id,
+        _ => unreachable!(),
+    };
+    assert!(
+        second_started_id < 0 && second_started_id != first_started_id,
+        "second incognito command must get a distinct negative ID (first={first_started_id}, second={second_started_id})"
+    );
+    let second_finished_id = match client
+        .wait_for_event(
+            Duration::from_secs(10),
+            |ev| matches!(ev, DaemonEvent::CommandFinished { pane_id: p, .. } if p == &pane_id),
+        )
+        .await
+    {
+        DaemonEvent::CommandFinished { command_id, .. } => command_id,
+        _ => unreachable!(),
+    };
+    assert_eq!(second_finished_id, second_started_id);
+
+    // Split incognito pane and exit the split cleanly -> must emit SessionLayoutUpdated even in incognito mode.
+    let split_pane_id = match client
+        .request(ClientRequest::SplitPane {
+            session_id: session_id.clone(),
+            target_pane_id: pane_id.clone(),
+            direction: SplitDirection::Vertical,
+            ratio: Some(0.5),
+            cwd: Some("/tmp".to_string()),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::PaneSplit { pane, .. } => pane.pane_id,
+        other => panic!("expected PaneSplit in incognito session, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &split_pane_id).await;
+    client.send_pty(&split_pane_id, b"exit\n").await;
+    let layout_ev = client
+        .wait_for_event(Duration::from_secs(10), |ev| {
+            matches!(
+                ev,
+                DaemonEvent::SessionLayoutUpdated { session_id: s, layout, .. }
+                if s == &session_id && active_pane_ids(layout) == vec![pane_id.clone()]
+            )
+        })
+        .await;
+    assert!(matches!(
+        layout_ev,
+        DaemonEvent::SessionLayoutUpdated { .. }
+    ));
+
+    let close_resp = client
+        .request(ClientRequest::CloseSession {
+            session_id: session_id.clone(),
+            force: false,
+        })
+        .await;
+    assert!(matches!(
+        close_resp,
+        DaemonResponse::CloseInitiated {
+            stack_entry: None,
+            undo_grace: None,
+            ..
+        }
+    ));
+
+    drop(client);
+    daemon.stop().await;
+
+    let store = Store::open(&db_path).expect("open sqlite store");
+    assert!(store
+        .list_history_sessions(&HistoryFilter::default())
+        .expect("list sessions")
+        .is_empty());
+    assert!(store
+        .inspect_session(&session_id)
+        .expect("inspect session")
+        .is_none());
+    assert!(store.get_pane(&pane_id).expect("get pane").is_none());
+    assert!(store
+        .search_commands("incognito_secret_marker", 20)
+        .expect("search commands")
+        .is_empty());
+    assert!(store
+        .peek_closed_stack(20)
+        .expect("peek closed stack")
+        .is_empty());
+    assert!(store
+        .list_crashed_active_sessions()
+        .expect("list crashed sessions")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn active_pane_undo_grace_and_same_session_vs_setsid_cleanup() {
+    let daemon = TestDaemon::start("termon-e2e-grace").await;
+    let db_path = daemon.db_path.clone();
+    let setsid_pid_file = daemon._dir.path().join("setsid.pid");
+    let same_pid_file = daemon._dir.path().join("same.pid");
+    let mut pid_guard = PidGuard::new();
+
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+    let resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 100,
+            rows: 24,
+        })
+        .await;
+
+    let (session_id, pane_id) = match resp {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane_id).await;
+
+    let launch_cmd = format!(
+        "python3 -c 'import os,sys,time; (os.fork() and os._exit(0)); os.setsid(); open(sys.argv[1],\"w\").write(str(os.getpid())); time.sleep(60)' \"{}\" </dev/null >/dev/null 2>&1 & sleep 60 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; echo JOBS_LAUNCHED\n",
+        setsid_pid_file.display(),
+        same_pid_file.display()
+    );
+    client.send_pty(&pane_id, launch_cmd.as_bytes()).await;
+    client
+        .wait_for_pty_contains(&pane_id, "JOBS_LAUNCHED", Duration::from_secs(10))
+        .await;
+
+    let read_pid = |path: &Path| -> Option<i32> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&pid| pid > 1)
+    };
+
+    let pid_deadline = Instant::now() + Duration::from_secs(10);
+    let (setsid_pid, same_pid) = loop {
+        if let (Some(sp), Some(jp)) = (read_pid(&setsid_pid_file), read_pid(&same_pid_file)) {
+            if is_pid_alive(sp) && is_pid_alive(jp) {
+                break (sp, jp);
+            }
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "timed out waiting for setsid and same-session sleeper PIDs"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    pid_guard.track(setsid_pid);
+    pid_guard.track(same_pid);
+
+    // Deleting an active session or active pane from history must be rejected cleanly.
+    let del_active_pane = client
+        .request(ClientRequest::DeleteHistory {
+            target: termon_core::protocol::DeleteHistoryTarget::Pane {
+                pane_id: pane_id.clone(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(del_active_pane, DaemonResponse::Error { ref code, .. } if code == "cannot_delete_active"),
+        "expected cannot_delete_active for live pane, got {del_active_pane:?}"
+    );
+    let del_active_sess = client
+        .request(ClientRequest::DeleteHistory {
+            target: termon_core::protocol::DeleteHistoryTarget::Session {
+                session_id: session_id.clone(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(del_active_sess, DaemonResponse::Error { ref code, .. } if code == "cannot_delete_active"),
+        "expected cannot_delete_active for live session, got {del_active_sess:?}"
+    );
+
+    // Close pane -> must enter undo_grace and emit UndoGraceStarted (UndoToast).
+    let close_resp = client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: pane_id.clone(),
+            force: false,
+        })
+        .await;
+    match close_resp {
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(grace),
+            ..
+        } => {
+            assert_eq!(grace.pane_id, pane_id);
+            assert_eq!(grace.session_id, session_id);
+        }
+        other => panic!("expected CloseInitiated with undo_grace, got {other:?}"),
+    }
+
+    let ev = client
+        .wait_for_event(
+            Duration::from_secs(5),
+            |ev| matches!(ev, DaemonEvent::UndoGraceStarted { pane_id: p, .. } if p == &pane_id),
+        )
+        .await;
+    assert!(matches!(ev, DaemonEvent::UndoGraceStarted { .. }));
+
+    {
+        let store = Store::open(&db_path).expect("open store");
+        let pane_rec = store
+            .get_pane(&pane_id)
+            .expect("get pane")
+            .expect("pane exists");
+        assert_eq!(pane_rec.state, PaneState::UndoGrace);
+    }
+
+    // UndoClose -> must reattach the live PTY without killing either job.
+    let undo_resp = client
+        .request(ClientRequest::UndoClose { stack_id: None })
+        .await;
+    match undo_resp {
+        DaemonResponse::UndoRestored {
+            sessions,
+            reattached_pane_ids,
+            ..
+        } => {
+            assert!(reattached_pane_ids.contains(&pane_id));
+            assert_eq!(sessions.len(), 1);
+            assert!(sessions[0].panes[0].reattached_live);
+            assert!(
+                sessions[0].panes[0].restored_scrollback.is_some(),
+                "live grace reattach must include in-memory scrollback inline"
+            );
+        }
+        other => panic!("expected UndoRestored reattaching live pane, got {other:?}"),
+    }
+
+    // Active (live) panes must still reject DeleteHistory.
+    let del_active_pane = client
+        .request(ClientRequest::DeleteHistory {
+            target: termon_core::protocol::DeleteHistoryTarget::Pane {
+                pane_id: pane_id.clone(),
+            },
+        })
+        .await;
+    assert!(
+        matches!(del_active_pane, DaemonResponse::Error { ref code, .. } if code == "cannot_delete_active"),
+        "expected cannot_delete_active for active pane, got {del_active_pane:?}"
+    );
+
+    client
+        .send_pty(&pane_id, b"echo STILL_LIVE_AFTER_UNDO\n")
+        .await;
+    client
+        .wait_for_pty_contains(&pane_id, "STILL_LIVE_AFTER_UNDO", Duration::from_secs(10))
+        .await;
+    assert!(is_pid_alive(same_pid));
+    assert!(is_pid_alive(setsid_pid));
+
+    // Close again -> enters undo_grace -> KillGracePane kills same-session job while keeping setsid alive.
+    let close_again = client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: pane_id.clone(),
+            force: false,
+        })
+        .await;
+    assert!(matches!(
+        close_again,
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(_),
+            ..
+        }
+    ));
+
+    let kill_resp = client
+        .request(ClientRequest::KillGracePane {
+            pane_id: pane_id.clone(),
+        })
+        .await;
+    assert!(matches!(kill_resp, DaemonResponse::Ack));
+
+    let expired_ev = client
+        .wait_for_event(Duration::from_secs(5), |ev| {
+            matches!(ev, DaemonEvent::UndoGraceExpired { pane_id: p, killed: true, .. } if p == &pane_id)
+        })
+        .await;
+    assert!(matches!(expired_ev, DaemonEvent::UndoGraceExpired { .. }));
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while is_pid_alive(same_pid) {
+        assert!(
+            Instant::now() < exit_deadline,
+            "same-session sleeper pid {same_pid} did not exit after KillGracePane"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        is_pid_alive(setsid_pid),
+        "detached setsid sleeper pid {setsid_pid} should remain alive after KillGracePane"
+    );
+
+    drop(client);
+    daemon.stop().await;
+    // pid_guard drops and kills setsid_pid cleanly.
+}
+
+#[tokio::test]
+async fn multi_session_window_batch_restore_and_deleted_cwd_fallback() {
+    let daemon = TestDaemon::start("termon-e2e-batch").await;
+    let ephemeral_dir = daemon._dir.path().join("ephemeral_workdir");
+    std::fs::create_dir_all(&ephemeral_dir).expect("create ephemeral workdir");
+
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    // Create s1 in ephemeral_dir.
+    let s1_resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(ephemeral_dir.to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+    let (s1_id, s1_pane_id) = match s1_resp {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for s1, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &s1_pane_id).await;
+
+    // Create s2 and split it into 2 panes.
+    let s2_resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some("/tmp".to_string()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+    let (s2_id, s2_root_pane) = match s2_resp {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for s2, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &s2_root_pane).await;
+
+    let split_resp = client
+        .request(ClientRequest::SplitPane {
+            session_id: s2_id.clone(),
+            target_pane_id: s2_root_pane.clone(),
+            direction: SplitDirection::Vertical,
+            ratio: Some(0.6),
+            cwd: Some("/tmp".to_string()),
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+    let s2_split_pane = match split_resp {
+        DaemonResponse::PaneSplit { pane, layout, .. } => {
+            assert!(matches!(layout, LayoutNode::Split { .. }));
+            pane.pane_id
+        }
+        other => panic!("expected PaneSplit for s2, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &s2_split_pane).await;
+
+    // Close both sessions together as a window batch.
+    let batch_resp = client
+        .request(ClientRequest::CloseWindowBatch {
+            session_ids: vec![s1_id.clone(), s2_id.clone()],
+        })
+        .await;
+    match batch_resp {
+        DaemonResponse::WindowBatchClosed {
+            stack_entry: Some(entry),
+        } => {
+            assert_eq!(entry.kind, ClosedKind::SessionBatch);
+            assert_eq!(entry.target_ids, vec![s1_id.clone(), s2_id.clone()]);
+        }
+        other => panic!("expected WindowBatchClosed with stack entry, got {other:?}"),
+    }
+
+    // Delete s1's working directory before restore.
+    std::fs::remove_dir_all(&ephemeral_dir).expect("delete ephemeral workdir");
+    assert!(!ephemeral_dir.exists());
+
+    // UndoClose -> must restore both s1 (with $HOME fallback notice) and s2 (with split layout).
+    let undo_resp = client
+        .request(ClientRequest::UndoClose { stack_id: None })
+        .await;
+    let restored_sessions = match undo_resp {
+        DaemonResponse::UndoRestored {
+            kind: Some(ClosedKind::SessionBatch),
+            sessions,
+            ..
+        } => sessions,
+        other => panic!("expected UndoRestored SessionBatch, got {other:?}"),
+    };
+    assert_eq!(restored_sessions.len(), 2);
+
+    let expected_home = dirs::home_dir()
+        .expect("resolve HOME dir")
+        .to_string_lossy()
+        .into_owned();
+
+    let r1 = restored_sessions
+        .iter()
+        .find(|s| s.session.id == s1_id)
+        .expect("s1 restored");
+    assert_eq!(r1.panes.len(), 1);
+    assert_eq!(r1.panes[0].pane.cwd, expected_home);
+    assert!(
+        r1.panes[0].cwd_fallback_notice.is_some(),
+        "expected cwd_fallback_notice when original cwd was deleted"
+    );
+
+    // Verify s1's restored live shell actually runs in $HOME.
+    let r1_pane_id = r1.panes[0].pane.pane_id.clone();
+    client
+        .send_pty(&r1_pane_id, b"printf 'RESTORED_PWD=%s\\n' \"$PWD\"\n")
+        .await;
+    client
+        .wait_for_pty_contains(
+            &r1_pane_id,
+            &format!("RESTORED_PWD={expected_home}"),
+            Duration::from_secs(10),
+        )
+        .await;
+
+    let r2 = restored_sessions
+        .iter()
+        .find(|s| s.session.id == s2_id)
+        .expect("s2 restored");
+    assert!(
+        matches!(
+            r2.session.layout,
+            LayoutNode::Split {
+                direction: SplitDirection::Vertical,
+                ..
+            }
+        ),
+        "expected s2 to restore its vertical split layout, got {:?}",
+        r2.session.layout
+    );
+    assert_eq!(active_pane_ids(&r2.session.layout).len(), 2);
+    assert_eq!(r2.panes.len(), 2);
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn split_pane_reinsert_fallback_and_grace_reopen_after_session_closed() {
+    let daemon = TestDaemon::start("termon-e2e-focus5").await;
+    let same_pid_file = daemon._dir.path().join("focus5_same.pid");
+    let mut pid_guard = PidGuard::new();
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    // Create session S with root pane p1, split p1 -> p2, then split p2 -> p3 (so p3's parent is p2).
+    let s_resp = client
+        .request(ClientRequest::CreateSession {
+            cwd: Some("/tmp".to_string()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 100,
+            rows: 24,
+        })
+        .await;
+    let (session_id, p1) = match s_resp {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &p1).await;
+
+    let p2 = match client
+        .request(ClientRequest::SplitPane {
+            session_id: session_id.clone(),
+            target_pane_id: p1.clone(),
+            direction: SplitDirection::Vertical,
+            ratio: Some(0.5),
+            cwd: Some("/tmp".to_string()),
+            cols: 100,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::PaneSplit { pane, .. } => pane.pane_id,
+        other => panic!("expected PaneSplit p2, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &p2).await;
+
+    let p3 = match client
+        .request(ClientRequest::SplitPane {
+            session_id: session_id.clone(),
+            target_pane_id: p2.clone(),
+            direction: SplitDirection::Horizontal,
+            ratio: Some(0.5),
+            cwd: Some("/tmp".to_string()),
+            cols: 100,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::PaneSplit { pane, .. } => pane.pane_id,
+        other => panic!("expected PaneSplit p3, got {other:?}"),
+    };
+    wait_for_prompt_ready(&client, &p3).await;
+
+    // Part A: Close p3, then close its parent p2; only p1 stays focused.
+    let p3_stack_id = match client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: p3.clone(),
+            force: false,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            stack_entry: Some(entry),
+            session_closed: false,
+            ..
+        } => entry.id,
+        other => panic!("expected CloseInitiated for p3, got {other:?}"),
+    };
+
+    let close_p2 = client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: p2.clone(),
+            force: false,
+        })
+        .await;
+    assert!(matches!(
+        close_p2,
+        DaemonResponse::CloseInitiated {
+            session_closed: false,
+            ..
+        }
+    ));
+
+    // UndoClose p3 while its parent p2 is closed -> must fall back to splitting focused pane p1.
+    let undo_p3 = client
+        .request(ClientRequest::UndoClose {
+            stack_id: Some(p3_stack_id),
+        })
+        .await;
+    match undo_p3 {
+        DaemonResponse::UndoRestored {
+            kind: Some(ClosedKind::Pane),
+            sessions,
+            ..
+        } => {
+            assert_eq!(sessions.len(), 1);
+            let layout = &sessions[0].session.layout;
+            assert!(
+                matches!(
+                    layout,
+                    LayoutNode::Split {
+                        direction: SplitDirection::Horizontal,
+                        ..
+                    }
+                ),
+                "expected fallback Horizontal split against focused pane p1, got {layout:?}"
+            );
+            assert_eq!(active_pane_ids(layout), vec![p1.clone(), p3.clone()]);
+        }
+        other => panic!("expected UndoRestored for p3 fallback reinsert, got {other:?}"),
+    }
+    wait_for_prompt_ready(&client, &p3).await;
+
+    // Part B: Launch active job in p3, close p3 into undo_grace, then close remaining pane p1 so
+    // the session closes while p3 is still in grace_pool.
+    let job_cmd = format!(
+        "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; echo FOCUS5_JOB_UP\n",
+        same_pid_file.display()
+    );
+    client.send_pty(&p3, job_cmd.as_bytes()).await;
+    client
+        .wait_for_pty_contains(&p3, "FOCUS5_JOB_UP", Duration::from_secs(10))
+        .await;
+
+    let pid_deadline = Instant::now() + Duration::from_secs(10);
+    let sleeper_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&same_pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&pid| pid > 1 && is_pid_alive(pid))
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "timed out waiting for focus5 sleeper PID"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    pid_guard.track(sleeper_pid);
+
+    let grace_stack_id = match client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: p3.clone(),
+            force: false,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(grace),
+            stack_entry: Some(entry),
+            session_closed: false,
+            ..
+        } => {
+            assert_eq!(grace.pane_id, p3);
+            entry.id
+        }
+        other => panic!("expected CloseInitiated with undo_grace for p3, got {other:?}"),
+    };
+
+    // Repeated ClosePane on an already-grace pane must be rejected cleanly.
+    let dup_close = client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: p3.clone(),
+            force: false,
+        })
+        .await;
+    assert!(matches!(
+        dup_close,
+        DaemonResponse::Error { ref code, .. } if code == "already_in_undo_grace"
+    ));
+
+    // Close the last remaining active pane (p1) so the session closes while p3 is still in grace.
+    let close_p1 = client
+        .request(ClientRequest::ClosePane {
+            session_id: session_id.clone(),
+            pane_id: p1.clone(),
+            force: false,
+        })
+        .await;
+    assert!(matches!(
+        close_p1,
+        DaemonResponse::CloseInitiated {
+            session_closed: true,
+            undo_grace: None,
+            ..
+        }
+    ));
+
+    // UndoClose p3 from live grace pool after its session was closed -> must reopen session cleanly
+    // with LayoutNode::leaf(p3) and reattach the live PTY!
+    let reopen_resp = client
+        .request(ClientRequest::UndoClose {
+            stack_id: Some(grace_stack_id),
+        })
+        .await;
+    match reopen_resp {
+        DaemonResponse::UndoRestored {
+            kind: Some(ClosedKind::Pane),
+            sessions,
+            reattached_pane_ids,
+        } => {
+            assert_eq!(reattached_pane_ids, vec![p3.clone()]);
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session.layout, LayoutNode::leaf(p3.clone()));
+            assert!(sessions[0].panes[0].reattached_live);
+        }
+        other => panic!("expected UndoRestored reopening session with live p3, got {other:?}"),
+    }
+
+    client.send_pty(&p3, b"echo LIVE_REOPEN_OK\n").await;
+    client
+        .wait_for_pty_contains(&p3, "LIVE_REOPEN_OK", Duration::from_secs(10))
+        .await;
+
+    drop(client);
+    daemon.stop().await;
+}
