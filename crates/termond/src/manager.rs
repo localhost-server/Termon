@@ -3982,20 +3982,18 @@ impl SessionManager {
                     focused_pane_id: new_focus,
                 });
             }
-            Some(Err(())) => {
-                if !pane.incognito {
-                    let _ = self
-                        .db
-                        .call(|reply| DbOp::MarkSessionState {
-                            session_id: session_id.to_string(),
-                            state: SessionState::Closed,
-                            closed_at: Some(now),
-                            reply,
-                        })
-                        .await;
-                }
+            Some(Err(())) if !pane.incognito => {
+                let _ = self
+                    .db
+                    .call(|reply| DbOp::MarkSessionState {
+                        session_id: session_id.to_string(),
+                        state: SessionState::Closed,
+                        closed_at: Some(now),
+                        reply,
+                    })
+                    .await;
             }
-            None => {}
+            Some(Err(())) | None => {}
         }
 
         self.emit_event(DaemonEvent::PaneExited {

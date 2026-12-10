@@ -113,7 +113,7 @@ impl PtyHandle {
             .map_err(|err| PtyError::Pty(err.to_string()))?;
 
         let (tx, rx) = mpsc::channel(PTY_CHANNEL_CAPACITY);
-        let thread_name = format!("pty-read-{}", &pane_id.chars().take(12).collect::<String>());
+        let thread_name = format!("pty-read-{}", pane_id.chars().take(12).collect::<String>());
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
