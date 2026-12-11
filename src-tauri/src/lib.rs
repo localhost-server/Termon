@@ -379,9 +379,35 @@ pub fn parse_launch_options(args: &[String]) -> LaunchOptions {
     opts
 }
 
+/// Resolve the best icon value for KDE/Dolphin `.desktop` entries.
+/// Using an absolute PNG path when installed bypasses stale in-memory Qt/KDE
+/// icon theme caches in already-running Dolphin windows.
+fn resolve_dolphin_termon_icon() -> String {
+    for candidate in [
+        "/usr/share/icons/hicolor/64x64/apps/termon.png",
+        "/usr/share/pixmaps/termon.png",
+    ] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    {
+        let user_icon = data_dir.join("icons/hicolor/64x64/apps/termon.png");
+        if user_icon.is_file() {
+            return user_icon.to_string_lossy().into_owned();
+        }
+    }
+    "termon".to_string()
+}
+
 /// Generate the KDE/Dolphin right-click service menu entry for "Open in Termon".
 pub fn render_dolphin_open_here_desktop(termon_exec: &str) -> String {
     let exec_cmd = quote_posix_arg(termon_exec);
+    let icon = resolve_dolphin_termon_icon();
     format!(
         "[Desktop Entry]\n\
          Type=Service\n\
@@ -394,7 +420,7 @@ pub fn render_dolphin_open_here_desktop(termon_exec: &str) -> String {
          \n\
          [Desktop Action openInTermon]\n\
          Name=Open in Termon\n\
-         Icon=termon\n\
+         Icon={icon}\n\
          Exec={exec_cmd} --working-directory %f\n"
     )
 }
@@ -402,6 +428,7 @@ pub fn render_dolphin_open_here_desktop(termon_exec: &str) -> String {
 /// Generate the KDE/Dolphin right-click service menu entry for "Run in Termon".
 pub fn render_dolphin_run_in_desktop(termon_exec: &str) -> String {
     let exec_cmd = quote_posix_arg(termon_exec);
+    let icon = resolve_dolphin_termon_icon();
     format!(
         "[Desktop Entry]\n\
          Type=Service\n\
@@ -414,7 +441,7 @@ pub fn render_dolphin_run_in_desktop(termon_exec: &str) -> String {
          \n\
          [Desktop Action runInTermon]\n\
          Name=Run in Termon\n\
-         Icon=termon\n\
+         Icon={icon}\n\
          Exec={exec_cmd} --run-file %f\n"
     )
 }
@@ -573,6 +600,22 @@ fn install_linux_file_manager_menus(termon_exec: &str) -> Vec<String> {
         return installed;
     };
 
+    // Ensure a user-level hicolor icon exists for tarball/dev installs without /usr/share icons.
+    if !Path::new("/usr/share/icons/hicolor/64x64/apps/termon.png").is_file()
+        && !Path::new("/usr/share/pixmaps/termon.png").is_file()
+    {
+        let user_icon = data_dir
+            .join("icons")
+            .join("hicolor")
+            .join("64x64")
+            .join("apps")
+            .join("termon.png");
+        if let Some(parent) = user_icon.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&user_icon, include_bytes!("../icons/64x64.png"));
+    }
+
     // Dolphin / KDE 6 (`kio/servicemenus`) and KDE 5 (`kservices5/ServiceMenus`)
     let open_here = render_dolphin_open_here_desktop(termon_exec);
     let run_in = render_dolphin_run_in_desktop(termon_exec);
@@ -628,13 +671,14 @@ fn ensure_user_desktop_entry(termon_exec: &str) -> Result<(), String> {
     std::fs::create_dir_all(&apps_dir)
         .map_err(|err| format!("failed to create `{}`: {err}", apps_dir.display()))?;
     let desktop_path = apps_dir.join("termon.desktop");
+    let icon = resolve_dolphin_termon_icon();
     let contents = format!(
         "[Desktop Entry]\n\
          Name=Termon\n\
          Comment=Fast browser-style terminal with session history, split lineage, and restore\n\
          TryExec={termon_exec}\n\
          Exec={termon_exec}\n\
-         Icon=termon\n\
+         Icon={icon}\n\
          Terminal=false\n\
          Type=Application\n\
          Categories=System;TerminalEmulator;\n\
@@ -3365,11 +3409,13 @@ mod tests {
 
         let open_desktop = render_dolphin_open_here_desktop("termon");
         assert!(open_desktop.contains("Name=Open in Termon"));
+        assert!(open_desktop.contains("Icon="));
         assert!(open_desktop.contains("X-KDE-Priority=TopLevel"));
         assert!(open_desktop.contains("Exec=termon --working-directory %f"));
 
         let run_desktop = render_dolphin_run_in_desktop("termon");
         assert!(run_desktop.contains("Name=Run in Termon"));
+        assert!(run_desktop.contains("Icon="));
         assert!(run_desktop.contains("text/x-python"));
         assert!(run_desktop.contains("application/x-executable"));
         assert!(run_desktop.contains("Exec=termon --run-file %f"));

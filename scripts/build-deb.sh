@@ -27,9 +27,12 @@ install -dm755 \
   "$PKG_DIR/usr/bin" \
   "$PKG_DIR/usr/share" \
   "$PKG_DIR/usr/share/applications" \
+  "$PKG_DIR/usr/share/pixmaps" \
   "$PKG_DIR/usr/share/icons" \
   "$PKG_DIR/usr/share/icons/hicolor" \
+  "$PKG_DIR/usr/share/icons/hicolor/16x16/apps" \
   "$PKG_DIR/usr/share/icons/hicolor/32x32/apps" \
+  "$PKG_DIR/usr/share/icons/hicolor/48x48/apps" \
   "$PKG_DIR/usr/share/icons/hicolor/64x64/apps" \
   "$PKG_DIR/usr/share/icons/hicolor/128x128/apps" \
   "$PKG_DIR/usr/share/icons/hicolor/256x256/apps" \
@@ -37,11 +40,14 @@ install -dm755 \
 
 install -m755 "$ROOT_DIR/target/release/termon" "$PKG_DIR/usr/bin/termon"
 install -m755 "$ROOT_DIR/target/release/termond" "$PKG_DIR/usr/bin/termond"
+install -m644 "$ROOT_DIR/src-tauri/icons/16x16.png" "$PKG_DIR/usr/share/icons/hicolor/16x16/apps/termon.png"
 install -m644 "$ROOT_DIR/src-tauri/icons/32x32.png" "$PKG_DIR/usr/share/icons/hicolor/32x32/apps/termon.png"
+install -m644 "$ROOT_DIR/src-tauri/icons/48x48.png" "$PKG_DIR/usr/share/icons/hicolor/48x48/apps/termon.png"
 install -m644 "$ROOT_DIR/src-tauri/icons/64x64.png" "$PKG_DIR/usr/share/icons/hicolor/64x64/apps/termon.png"
 install -m644 "$ROOT_DIR/src-tauri/icons/128x128.png" "$PKG_DIR/usr/share/icons/hicolor/128x128/apps/termon.png"
 install -m644 "$ROOT_DIR/src-tauri/icons/256x256.png" "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/termon.png"
 install -m644 "$ROOT_DIR/src-tauri/icons/512x512.png" "$PKG_DIR/usr/share/icons/hicolor/512x512/apps/termon.png"
+install -m644 "$ROOT_DIR/src-tauri/icons/64x64.png" "$PKG_DIR/usr/share/pixmaps/termon.png"
 
 cat << 'EOF' > "$PKG_DIR/usr/share/applications/termon.desktop"
 [Desktop Entry]
@@ -78,8 +84,13 @@ EOF
 cat << 'EOF' > "$PKG_DIR/DEBIAN/postinst"
 #!/bin/sh
 set -e
-if [ "$1" = "configure" ] && command -v update-alternatives >/dev/null 2>&1; then
-  update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/termon 60
+if [ "$1" = "configure" ]; then
+  if command -v update-alternatives >/dev/null 2>&1; then
+    update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/termon 60
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
 fi
 exit 0
 EOF
