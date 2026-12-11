@@ -2129,7 +2129,7 @@ describe("App integration", () => {
     expect(ipcMocks.attachPane).not.toHaveBeenCalled();
   });
 
-  it("forwards Alt+V (\\x1bv) on Linux/Windows to PTY when clipboard holds an image so agy/claude attaches it on Ctrl+V", async () => {
+  it("forwards Alt+V (\\x1bv) on Linux/Windows when clipboard holds an image in an active app (agy/claude), but not on an idle shell prompt", async () => {
     const sess = makeLiveSession("sess-agy", "pane-agy", "/home/kali");
     ipcMocks.createSession.mockResolvedValueOnce(sess);
     ipcMocks.readClipboardText.mockResolvedValue("");
@@ -2138,7 +2138,26 @@ describe("App integration", () => {
     render(<App />);
     await waitFor(() => expect(ipcMocks.createSession).toHaveBeenCalledTimes(1));
 
+    // 1. At an idle shell prompt (no running command / alt-screen), Ctrl+V must NOT send Alt+V
+    // (which would trigger fish's edit_command_buffer error).
     ipcMocks.ptyWrite.mockClear();
+    ipcMocks.clipboardHasImage.mockClear();
+    fireEvent.keyDown(window, { key: "v", ctrlKey: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ipcMocks.ptyWrite).not.toHaveBeenCalled();
+
+    // 2. Once `agy` (or any foreground app / alt-screen TUI) is running, Ctrl+V forwards \x1bv.
+    act(() => {
+      for (const listener of ipcMocks.listeners.daemonEvent) {
+        listener({
+          type: "alt_screen_changed",
+          session_id: "sess-agy",
+          pane_id: "pane-agy",
+          active: true,
+        });
+      }
+    });
+
     fireEvent.keyDown(window, { key: "v", ctrlKey: true });
 
     await waitFor(() => {

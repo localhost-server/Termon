@@ -2122,8 +2122,20 @@ export function App() {
     }
 
     // No clipboard text: if the clipboard holds an image (e.g. screenshot copied for `agy` or
-    // `claude`), forward the native CLI image-paste keystroke (Alt+V `\x1bv` on Linux/Windows,
-    // Ctrl+V `\x16` on macOS) so plain Ctrl+V / Cmd+V attaches the image directly.
+    // `claude`) AND the pane is currently running a foreground app or alt-screen TUI (not an idle
+    // shell prompt where Alt+V in fish triggers `edit_command_buffer`), forward the native CLI
+    // image-paste keystroke (Alt+V `\x1bv` on Linux/Windows, Ctrl+V `\x16` on macOS).
+    let targetPane: PaneState | null = null;
+    for (const sess of sessionsRef.current) {
+      if (sess.panes[paneId]) {
+        targetPane = sess.panes[paneId];
+        break;
+      }
+    }
+    if (!targetPane || (!targetPane.altScreen && !paneHasActiveProcess(targetPane))) {
+      return;
+    }
+
     try {
       const hasImage =
         typeof ipc.clipboardHasImage === "function" ? await ipc.clipboardHasImage() : false;
