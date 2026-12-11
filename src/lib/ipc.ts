@@ -13,6 +13,7 @@ export const EVENT_OPEN_NEW_TAB = "termon://open-new-tab" as const;
 export const EVENT_ADOPT_SESSIONS = "termon://adopt-sessions" as const;
 export const EVENT_DETACH_SESSIONS = "termon://detach-sessions" as const;
 export const EVENT_TAB_DROP_PREVIEW = "termon://tab-drop-preview" as const;
+export const EVENT_FILES_DROPPED = "termon://files-dropped" as const;
 
 export interface WindowMode {
   label: string;
@@ -76,6 +77,11 @@ export interface TabDropPreviewEvent {
   target_window?: string;
   active: boolean;
   tab_title: string | null;
+}
+
+export interface FilesDroppedEvent {
+  target_window?: string;
+  paths: string[];
 }
 
 export interface TabDropHoverTarget {
@@ -782,17 +788,39 @@ export async function readClipboardText(): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const text = await invoke<string>("plugin:clipboard-manager|read_text");
-      if (typeof text === "string") {
-        return text;
-      }
+      return typeof text === "string" ? text : "";
     } catch {
-      // Fall back to navigator.clipboard below
+      // Native clipboard returns an error when clipboard holds non-text data (e.g. image/png)
+      return "";
     }
   }
   if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-    return navigator.clipboard.readText();
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
+    }
   }
   return "";
+}
+
+export async function clipboardHasImage(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      return Boolean(await invoke<boolean>("clipboard_has_image"));
+    } catch {
+      return false;
+    }
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function") {
+    try {
+      const items = await navigator.clipboard.read();
+      return items.some((item) => item.types.some((t) => t.startsWith("image/")));
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function writeClipboardText(text: string): Promise<void> {
@@ -1109,6 +1137,12 @@ export function onTabDropPreview(
   return listenWindowEvent<TabDropPreviewEvent>(EVENT_TAB_DROP_PREVIEW, handler);
 }
 
+export function onFilesDropped(
+  handler: (event: FilesDroppedEvent) => void,
+): Promise<UnlistenFn> {
+  return listenWindowEvent<FilesDroppedEvent>(EVENT_FILES_DROPPED, handler);
+}
+
 export const ipc = {
   daemonRequest,
   ptyWrite,
@@ -1133,6 +1167,7 @@ export const ipc = {
   getDefaultTerminalStatus,
   setAsDefaultTerminal,
   readClipboardText,
+  clipboardHasImage,
   writeClipboardText,
   createSession,
   splitPane,
@@ -1164,4 +1199,5 @@ export const ipc = {
   onAdoptSessions,
   onDetachSessions,
   onTabDropPreview,
+  onFilesDropped,
 };

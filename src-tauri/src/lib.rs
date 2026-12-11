@@ -38,6 +38,8 @@ pub const EVENT_ADOPT_SESSIONS: &str = "termon://adopt-sessions";
 pub const EVENT_DETACH_SESSIONS: &str = "termon://detach-sessions";
 /// Tauri event emitted to a target window to highlight its tab bar during cross-window tab drag.
 pub const EVENT_TAB_DROP_PREVIEW: &str = "termon://tab-drop-preview";
+/// Tauri event emitted to a window when the user drops OS file(s) (e.g. images) onto it.
+pub const EVENT_FILES_DROPPED: &str = "termon://files-dropped";
 
 const OUTBOX_CAPACITY: usize = 1024;
 const DAEMON_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -111,6 +113,23 @@ pub struct TabDropPreviewEvent {
     pub target_window: String,
     pub active: bool,
     pub tab_title: Option<String>,
+}
+
+/// Payload emitted on [`EVENT_FILES_DROPPED`] (`termon://files-dropped`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesDroppedEvent {
+    pub target_window: String,
+    pub paths: Vec<String>,
+}
+
+/// Resolve the desktop display name (`Termon` by default, or `TERMON_APP_NAME` e.g. `DTermon` for
+/// isolated side-by-side debug profiles).
+pub fn resolve_app_display_name() -> String {
+    std::env::var("TERMON_APP_NAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Termon".to_string())
 }
 
 /// Target window returned by `update_tab_drag_hover` when dragging a tab over another Termon window.
@@ -1605,10 +1624,11 @@ fn spawn_termon_window_at(
     } else {
         WebviewUrl::App(PathBuf::from("index.html"))
     };
+    let app_name = resolve_app_display_name();
     let title = if incognito {
-        "Termon (Incognito)"
+        format!("{app_name} (Incognito)")
     } else {
-        "Termon"
+        app_name
     };
 
     if let Ok(mut modes) = state.window_modes.lock() {
@@ -2696,9 +2716,27 @@ async fn set_as_default_terminal() -> Result<DefaultTerminalStatus, String> {
         .map_err(|err| format!("failed to run default terminal setup: {err}"))?
 }
 
+/// Check whether the system clipboard currently contains an image (e.g. screenshot / copied PNG).
+///
+/// Used so `Ctrl+V` / Paste forwards raw `Ctrl+V` (`\x16`) to terminal apps like `agy` and `claude`
+/// when the clipboard contains an image instead of plain text.
+///
+/// Frontend invoke: `invoke("clipboard_has_image")`.
+#[tauri::command]
+async fn clipboard_has_image(app: AppHandle) -> bool {
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        app.clipboard().read_image().is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Entrypoint for the Tauri v2 desktop host application.
 pub fn run() {
-    termon_core::logging::init_file_logging("termon");
+    let app_display_name = resolve_app_display_name();
+    let log_tag = app_display_name.to_ascii_lowercase();
+    termon_core::logging::init_file_logging(&log_tag);
 
     let cli_args: Vec<String> = std::env::args().collect();
     let mut launch = parse_launch_options(&cli_args);
@@ -2733,6 +2771,11 @@ pub fn run() {
         .manage(AppState::with_launch_options(launch))
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if app_display_name != "Termon" {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.set_title(&app_display_name);
+                }
+            }
             let bridge = Arc::clone(&app.state::<AppState>().bridge);
             let daemon_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -2796,6 +2839,27 @@ pub fn run() {
                     }
                 };
             }
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                let path_strings: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !path_strings.is_empty() {
+                    let label = window.label().to_string();
+                    let payload = FilesDroppedEvent {
+                        target_window: label.clone(),
+                        paths: path_strings,
+                    };
+                    if let Err(err) =
+                        window
+                            .app_handle()
+                            .emit_to(&label, EVENT_FILES_DROPPED, payload)
+                    {
+                        tracing::debug!(error = %err, "failed to emit files-dropped event");
+                    }
+                }
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -2819,6 +2883,7 @@ pub fn run() {
             get_launch_options,
             get_default_terminal_status,
             set_as_default_terminal,
+            clipboard_has_image,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Termon desktop application");
