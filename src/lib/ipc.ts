@@ -788,11 +788,10 @@ export async function readClipboardText(): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const text = await invoke<string>("plugin:clipboard-manager|read_text");
-      if (typeof text === "string") {
-        return text;
-      }
+      return typeof text === "string" ? text : "";
     } catch {
-      // Fall back to navigator.clipboard below
+      // Native clipboard returns an error when clipboard holds non-text data (e.g. image/png)
+      return "";
     }
   }
   if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {

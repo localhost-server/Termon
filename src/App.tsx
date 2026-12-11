@@ -56,7 +56,7 @@ import {
   getFirstLeafPaneId,
   getLeafPaneIds,
 } from "./lib/layoutUtils";
-import { resolveShortcut, type ShortcutAction } from "./lib/shortcuts";
+import { detectIsMac, resolveShortcut, type ShortcutAction } from "./lib/shortcuts";
 import {
   applyThemeToDocument,
   DEFAULT_THEME_CONFIG,
@@ -2122,12 +2122,14 @@ export function App() {
     }
 
     // No clipboard text: if the clipboard holds an image (e.g. screenshot copied for `agy` or
-    // `claude`), forward raw Ctrl+V (\x16) to the PTY just like Konsole so CLI tools attach it.
+    // `claude`), forward the native CLI image-paste keystroke (Alt+V `\x1bv` on Linux/Windows,
+    // Ctrl+V `\x16` on macOS) so plain Ctrl+V / Cmd+V attaches the image directly.
     try {
       const hasImage =
         typeof ipc.clipboardHasImage === "function" ? await ipc.clipboardHasImage() : false;
       if (hasImage) {
-        await ipc.ptyWrite(paneId, "\x16");
+        const imagePasteSeq = detectIsMac() ? "\x16" : "\x1bv";
+        await ipc.ptyWrite(paneId, imagePasteSeq);
       }
     } catch {
       // Ignore clipboard/PTY error

@@ -2129,7 +2129,7 @@ describe("App integration", () => {
     expect(ipcMocks.attachPane).not.toHaveBeenCalled();
   });
 
-  it("forwards raw Ctrl+V (\\x16) to PTY when clipboard holds an image so agy/claude can attach it", async () => {
+  it("forwards Alt+V (\\x1bv) on Linux/Windows to PTY when clipboard holds an image so agy/claude attaches it on Ctrl+V", async () => {
     const sess = makeLiveSession("sess-agy", "pane-agy", "/home/kali");
     ipcMocks.createSession.mockResolvedValueOnce(sess);
     ipcMocks.readClipboardText.mockResolvedValue("");
@@ -2143,7 +2143,7 @@ describe("App integration", () => {
 
     await waitFor(() => {
       expect(ipcMocks.clipboardHasImage).toHaveBeenCalledTimes(1);
-      expect(ipcMocks.ptyWrite).toHaveBeenCalledWith("pane-agy", "\x16");
+      expect(ipcMocks.ptyWrite).toHaveBeenCalledWith("pane-agy", "\x1bv");
     });
   });
 
