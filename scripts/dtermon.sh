@@ -4,7 +4,8 @@
 # so testing new features never disrupts your running Termon sessions.
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/dtermon-${UID}}"
 mkdir -p "$RUNTIME_DIR" "$HOME/.local/share/dtermon" "$HOME/.config/dtermon"
 
