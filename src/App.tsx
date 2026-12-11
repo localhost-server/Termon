@@ -3168,6 +3168,7 @@ export function App() {
         open={confirmCloseOpen}
         activeSessionCount={activeSessionCount || sessions.length}
         activeCommands={activeCommands}
+        undoGraceSecs={config.undo_grace_secs}
         onConfirm={() => {
           void performWindowClose();
         }}

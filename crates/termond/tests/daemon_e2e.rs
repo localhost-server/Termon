@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use termon_core::capture::decompress_bytes;
-use termon_core::db::{ClosedKind, HistoryFilter, PaneState, Store};
+use termon_core::db::{ClosedKind, HistoryFilter, PaneState, SessionState, Store};
 use termon_core::layout::{active_pane_ids, LayoutNode, SplitDirection};
 use termon_core::protocol::{
     encode_client_message, encode_frame, try_decode_frame, ClientMessage, ClientRequest,
@@ -1179,6 +1179,188 @@ async fn split_pane_reinsert_fallback_and_grace_reopen_after_session_closed() {
         .wait_for_pty_contains(&p3, "LIVE_REOPEN_OK", Duration::from_secs(10))
         .await;
 
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn window_batch_close_preserves_active_process_in_undo_grace_and_reattaches_live() {
+    let daemon = TestDaemon::start("termon-e2e-batch-grace").await;
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+    let dir_a = daemon._dir.path().join("proj-active");
+    let dir_b = daemon._dir.path().join("proj-idle");
+    let pid_file = daemon._dir.path().join("child.pid");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // Session A: active foreground process (`sleep 30`)
+    let (sess_a, pane_a) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(dir_a.to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for A, got {other:?}"),
+    };
+
+    // Session B: idle shell
+    let (sess_b, pane_b) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(dir_b.to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for B, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane_a).await;
+    wait_for_prompt_ready(&client, &pane_b).await;
+
+    // Start a real long-running foreground command inside Session A and record its PID.
+    let mut pid_guard = PidGuard::new();
+    let launch_cmd = format!(
+        "sleep 30 & SPID=$!; echo $SPID > \"{}\"; echo LIVE_CHILD_READY; wait $SPID\n",
+        pid_file.display()
+    );
+    client.send_pty(&pane_a, launch_cmd.as_bytes()).await;
+    client
+        .wait_for_pty_contains(&pane_a, "LIVE_CHILD_READY", Duration::from_secs(10))
+        .await;
+
+    let pid_deadline = Instant::now() + Duration::from_secs(10);
+    let child_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&pid| pid > 1)
+        {
+            if is_pid_alive(pid) {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < pid_deadline,
+            "timed out waiting for live child PID"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    pid_guard.track(child_pid);
+
+    // Ensure Session B is ready and idle.
+    client.send_pty(&pane_b, b"echo IDLE_READY\n").await;
+    client
+        .wait_for_pty_contains(&pane_b, "IDLE_READY", Duration::from_secs(10))
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Close the whole window as a batch (Close & Save).
+    let batch_stack_id = match client
+        .request(ClientRequest::CloseWindowBatch {
+            session_ids: vec![sess_a.clone(), sess_b.clone()],
+        })
+        .await
+    {
+        DaemonResponse::WindowBatchClosed {
+            stack_entry: Some(entry),
+        } => {
+            assert_eq!(entry.kind, ClosedKind::SessionBatch);
+            assert_eq!(entry.target_ids, vec![sess_a.clone(), sess_b.clone()]);
+            entry.id
+        }
+        other => panic!("expected WindowBatchClosed with stack entry, got {other:?}"),
+    };
+
+    // Active session A must be in UndoGrace (`Closing`) with its child process STILL ALIVE!
+    assert!(
+        is_pid_alive(child_pid),
+        "CloseWindowBatch must keep active child PID {child_pid} alive during Undo Grace"
+    );
+    let insp_a = match client
+        .request(ClientRequest::InspectSession {
+            session_id: sess_a.clone(),
+        })
+        .await
+    {
+        DaemonResponse::SessionInspection {
+            inspection: Some(i),
+        } => i,
+        other => panic!("expected SessionInspection for A, got {other:?}"),
+    };
+    assert_eq!(insp_a.session.state, SessionState::UndoGrace);
+    assert_eq!(insp_a.panes[0].state, PaneState::UndoGrace);
+
+    // Idle session B must be Closed immediately (zero wasted RAM).
+    let insp_b = match client
+        .request(ClientRequest::InspectSession {
+            session_id: sess_b.clone(),
+        })
+        .await
+    {
+        DaemonResponse::SessionInspection {
+            inspection: Some(i),
+        } => i,
+        other => panic!("expected SessionInspection for B, got {other:?}"),
+    };
+    assert_eq!(insp_b.session.state, SessionState::Closed);
+    assert_eq!(insp_b.panes[0].state, PaneState::Closed);
+
+    // Reopen Termon within the grace window -> RestoreBatch must reattach Session A LIVE
+    // (same running child PID, zero interruption!) and cold-restore idle Session B.
+    let restored = match client
+        .request(ClientRequest::RestoreBatch {
+            stack_id: Some(batch_stack_id),
+            session_ids: Vec::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => sessions,
+        other => panic!("expected SessionsRestored, got {other:?}"),
+    };
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].session.id, sess_a);
+    assert!(
+        restored[0].panes[0].reattached_live,
+        "Session A must reattach live from Undo Grace"
+    );
+    assert!(
+        restored[0].panes[0]
+            .restored_scrollback
+            .as_deref()
+            .unwrap_or("")
+            .contains("LIVE_CHILD_READY"),
+        "live reattached Session A must carry its in-memory scrollback"
+    );
+    assert!(
+        is_pid_alive(child_pid),
+        "child PID {child_pid} must still be running uninterrupted after RestoreBatch"
+    );
+
+    assert_eq!(restored[1].session.id, sess_b);
+    assert!(
+        !restored[1].panes[0].reattached_live,
+        "idle Session B was closed immediately and cold-restores cleanly"
+    );
+
+    // Clean up child process before stopping daemon.
+    client
+        .send_pty(&pane_a, b"\x03kill $SPID 2>/dev/null; exit\n")
+        .await;
     drop(client);
     daemon.stop().await;
 }
