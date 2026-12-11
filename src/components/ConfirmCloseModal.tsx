@@ -5,6 +5,7 @@ export interface ConfirmCloseModalProps {
   open: boolean;
   activeSessionCount: number;
   activeCommands: string[];
+  undoGraceSecs?: number;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -13,6 +14,7 @@ export function ConfirmCloseModal({
   open,
   activeSessionCount,
   activeCommands,
+  undoGraceSecs = 0,
   onConfirm,
   onCancel,
 }: ConfirmCloseModalProps) {
@@ -55,9 +57,20 @@ export function ConfirmCloseModal({
         </h2>
 
         <p className="modal-card__body">
-          The following commands are currently running. Closing will snapshot your scrollback,
-          folders, and command log so you can reopen everything with{" "}
-          <code>{detectIsMac() ? "⌘⇧T" : "Ctrl+Shift+T"}</code>.
+          {undoGraceSecs > 0 ? (
+            <>
+              The following commands are currently running. Closing keeps them alive for{" "}
+              <strong>{undoGraceSecs}s</strong> in Undo Grace — reopen Termon or press{" "}
+              <code>{detectIsMac() ? "⌘⇧T" : "Ctrl+Shift+T"}</code> within {undoGraceSecs}s to
+              reattach live without interrupting running tasks.
+            </>
+          ) : (
+            <>
+              The following commands are currently running. Closing will snapshot your scrollback,
+              folders, and command log so you can reopen everything with{" "}
+              <code>{detectIsMac() ? "⌘⇧T" : "Ctrl+Shift+T"}</code>.
+            </>
+          )}
         </p>
 
         {activeCommands.length > 0 && (

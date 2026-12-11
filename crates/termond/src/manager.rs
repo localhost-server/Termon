@@ -2131,35 +2131,77 @@ impl SessionManager {
         }
     }
 
-    async fn close_window_batch(&self, session_ids: Vec<String>) -> DaemonResponse {
-        let now = now_unix_millis();
-        let mut persisted_ids = Vec::new();
-        let mut panes_to_close = Vec::new();
+    async fn close_window_batch(self: &Arc<Self>, session_ids: Vec<String>) -> DaemonResponse {
+        struct ExistingBatchGracePane {
+            session_id: String,
+            pane_id: String,
+            fg_cmd: Option<String>,
+            fg_argv: Option<Vec<String>>,
+        }
+        struct ActiveBatchPane {
+            session_id: String,
+            pane_id: String,
+            fg_cmd: Option<String>,
+            fg_argv: Option<Vec<String>>,
+            cmd_text: Option<String>,
+        }
+        struct IdleBatchPane {
+            pane_id: String,
+            pty: Arc<PtyHandle>,
+            fg_cmd: Option<String>,
+            fg_argv: Option<Vec<String>>,
+        }
 
+        let now = now_unix_millis();
+        let undo_grace_secs = { self.state.lock().await.config.undo_grace_secs };
+
+        let mut persisted_ids = Vec::new();
         let mut closed_session_ids = Vec::new();
+        let mut incognito_panes = Vec::new();
+        let mut persisted_live_panes: Vec<(String, String)> = Vec::new();
+        let mut existing_grace_panes: Vec<ExistingBatchGracePane> = Vec::new();
+
         {
             let mut st = self.state.lock().await;
             for sid in &session_ids {
-                let Some(sess) = st.sessions.remove(sid) else {
+                let Some(is_incognito) = st.sessions.get(sid).map(|s| s.incognito) else {
                     continue;
                 };
                 closed_session_ids.push(sid.clone());
-                if !sess.incognito {
-                    persisted_ids.push(sid.clone());
-                }
-                let matching_panes: Vec<String> = st
-                    .panes
-                    .values()
-                    .filter(|p| p.session_id == *sid)
-                    .map(|p| p.pane_id.clone())
-                    .collect();
-                for pid in matching_panes {
-                    if let Some(entry) = st.grace_pool.remove(&pid) {
-                        entry.timer_task.abort();
+                if is_incognito {
+                    st.sessions.remove(sid);
+                    let matching_panes: Vec<String> = st
+                        .panes
+                        .values()
+                        .filter(|p| p.session_id == *sid)
+                        .map(|p| p.pane_id.clone())
+                        .collect();
+                    for pid in matching_panes {
+                        if let Some(entry) = st.grace_pool.remove(&pid) {
+                            entry.timer_task.abort();
+                        }
+                        if let Some(pane) = st.panes.remove(&pid) {
+                            pane.reader_task.abort();
+                            incognito_panes.push(pane);
+                        }
                     }
-                    if let Some(pane) = st.panes.remove(&pid) {
-                        pane.reader_task.abort();
-                        panes_to_close.push(pane);
+                } else {
+                    persisted_ids.push(sid.clone());
+                    for (pid, pane) in &st.panes {
+                        if pane.session_id == *sid {
+                            if pane.in_undo_grace {
+                                if let Some(entry) = st.grace_pool.get(pid) {
+                                    existing_grace_panes.push(ExistingBatchGracePane {
+                                        session_id: sid.clone(),
+                                        pane_id: pid.clone(),
+                                        fg_cmd: entry.fg_cmd.clone(),
+                                        fg_argv: entry.fg_argv.clone(),
+                                    });
+                                }
+                            } else {
+                                persisted_live_panes.push((sid.clone(), pid.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -2168,97 +2210,146 @@ impl SessionManager {
             }
         }
 
-        let mut ptys = Vec::with_capacity(panes_to_close.len());
-        let mut fg_updates = Vec::new();
+        // Tear down incognito panes immediately and clean up any linked AI conversations.
+        let mut ptys_to_teardown = Vec::new();
         let mut incognito_cleanup_list: Vec<HashMap<String, IncognitoCwdBaseline>> = Vec::new();
-        for mut pane in panes_to_close {
-            if pane.incognito {
-                let shell_pid = pane.pty.shell_pid();
-                let tty_fg_pgrp = pane.pty.tty_fg_pgrp();
-                if let Some(spid) = shell_pid {
-                    let snap = tokio::task::spawn_blocking(move || {
-                        inspect_shell_process(spid, tty_fg_pgrp)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    let cwd = snap
-                        .cwd
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| pane.tracker.cwd().to_string());
-                    mark_fg_cmd_in_incognito_baselines(
-                        &mut pane.incognito_ai_baselines,
-                        &cwd,
-                        snap.fg_cmd.as_deref(),
-                    );
-                }
-                incognito_cleanup_list.push(pane.incognito_ai_baselines);
-                ptys.push(pane.pty);
-                continue;
-            }
-            if !pane.incognito {
-                let shell_pid = pane.pty.shell_pid();
-                let tty_fg_pgrp = pane.pty.tty_fg_pgrp();
-                let snapshot = if let Some(spid) = shell_pid {
+        for mut pane in incognito_panes {
+            let shell_pid = pane.pty.shell_pid();
+            let tty_fg_pgrp = pane.pty.tty_fg_pgrp();
+            if let Some(spid) = shell_pid {
+                let snap =
                     tokio::task::spawn_blocking(move || inspect_shell_process(spid, tty_fg_pgrp))
                         .await
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                let cwd = snapshot
+                        .unwrap_or_default();
+                let cwd = snap
                     .cwd
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| pane.tracker.cwd().to_string());
+                mark_fg_cmd_in_incognito_baselines(
+                    &mut pane.incognito_ai_baselines,
+                    &cwd,
+                    snap.fg_cmd.as_deref(),
+                );
+            }
+            incognito_cleanup_list.push(pane.incognito_ai_baselines);
+            ptys_to_teardown.push(pane.pty);
+        }
+
+        // Inspect each persisted live pane: snapshot scrollback/CWD/fg command, then partition into
+        // active panes (kept alive in Undo Grace) vs idle panes (closed immediately).
+        let mut active_panes_info: Vec<ActiveBatchPane> = Vec::new();
+        let mut idle_panes_info: Vec<IdleBatchPane> = Vec::new();
+
+        for (sid, pid) in &persisted_live_panes {
+            let meta = {
+                let st = self.state.lock().await;
+                st.panes.get(pid).map(|p| {
+                    (
+                        Arc::clone(&p.pty),
+                        p.pty.shell_pid(),
+                        p.pty.tty_fg_pgrp(),
+                        p.current_command_id,
+                        p.current_command_text.clone(),
+                    )
+                })
+            };
+            let Some((pty, shell_pid, tty_fg_pgrp, cmd_id, cmd_text)) = meta else {
+                continue;
+            };
+            let snapshot = if let Some(spid) = shell_pid {
+                tokio::task::spawn_blocking(move || inspect_shell_process(spid, tty_fg_pgrp))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+
+            let snap_data = {
+                let mut st = self.state.lock().await;
+                if let Some(pane) = st.panes.get_mut(pid) {
+                    if let Some(ref cwd) = snapshot.cwd {
+                        pane.tracker.set_cwd(cwd.to_string_lossy().into_owned());
+                    }
+                    let cwd = pane.tracker.cwd().to_string();
+                    let raw_snap = pane.tracker.scrollback_snapshot_raw();
+                    Some((cwd, raw_snap))
+                } else {
+                    None
+                }
+            };
+            let mut saved_cwd = String::new();
+            if let Some((cwd, (line_count, raw_text))) = snap_data {
+                saved_cwd = cwd.clone();
                 self.db
                     .send_fire_and_forget(DbOp::UpdatePaneCwd {
-                        pane_id: pane.pane_id.clone(),
-                        cwd: cwd.clone(),
+                        pane_id: pid.clone(),
+                        cwd,
                         accessed_at: now,
                     })
                     .await;
-                if let Ok((line_count, ansi_blob)) = pane.tracker.compressed_scrollback() {
+                if let Ok(ansi_blob) = compress_bytes(raw_text.as_bytes()) {
                     self.db
                         .send_fire_and_forget(DbOp::SaveScrollbackSnapshot {
-                            pane_id: pane.pane_id.clone(),
+                            pane_id: pid.clone(),
                             captured_at: now,
                             line_count,
                             ansi_blob,
                         })
                         .await;
                 }
-                if let Some(ref cmd_ref) = snapshot.fg_cmd {
-                    if let Some(cid) = pane.current_command_id {
-                        self.db
-                            .send_fire_and_forget(DbOp::MarkFgAtClose {
-                                command_id: cid,
-                                was_fg_at_close: true,
-                            })
-                            .await;
-                    }
-                    let cmd_owned = cmd_ref.clone();
-                    let argv_owned = snapshot.fg_argv;
-                    let cwd_owned = cwd;
-                    let enriched = tokio::task::spawn_blocking(move || {
-                        enrich_resume_argv_for_cwd(&cmd_owned, &argv_owned, &cwd_owned)
-                    })
-                    .await
-                    .unwrap_or_default();
-                    let fg_argv = (!enriched.is_empty()).then_some(enriched);
-                    fg_updates.push((pane.pane_id.clone(), snapshot.fg_cmd, fg_argv));
+            }
+            if snapshot.fg_cmd.is_some() {
+                if let Some(cid) = cmd_id {
+                    self.db
+                        .send_fire_and_forget(DbOp::MarkFgAtClose {
+                            command_id: cid,
+                            was_fg_at_close: true,
+                        })
+                        .await;
                 }
             }
-            ptys.push(pane.pty);
+
+            let fg_argv = if let Some(ref cmd_ref) = snapshot.fg_cmd {
+                let cmd_owned = cmd_ref.clone();
+                let argv_owned = snapshot.fg_argv;
+                let cwd_owned = saved_cwd;
+                let enriched = tokio::task::spawn_blocking(move || {
+                    enrich_resume_argv_for_cwd(&cmd_owned, &argv_owned, &cwd_owned)
+                })
+                .await
+                .unwrap_or_default();
+                (!enriched.is_empty()).then_some(enriched)
+            } else {
+                (!snapshot.fg_argv.is_empty()).then_some(snapshot.fg_argv)
+            };
+
+            if undo_grace_secs > 0 && snapshot.has_active_jobs {
+                active_panes_info.push(ActiveBatchPane {
+                    session_id: sid.clone(),
+                    pane_id: pid.clone(),
+                    fg_cmd: snapshot.fg_cmd,
+                    fg_argv,
+                    cmd_text,
+                });
+            } else {
+                idle_panes_info.push(IdleBatchPane {
+                    pane_id: pid.clone(),
+                    pty,
+                    fg_cmd: snapshot.fg_cmd,
+                    fg_argv,
+                });
+            }
         }
 
+        // Persist a single SessionBatch entry on closed_stack preserving tab order.
         let stack_entry = if persisted_ids.is_empty() {
             None
         } else {
             match self
                 .db
                 .call(|reply| DbOp::CloseSessionsBatch {
-                    session_ids: persisted_ids,
+                    session_ids: persisted_ids.clone(),
                     closed_at: now,
                     reply,
                 })
@@ -2269,26 +2360,144 @@ impl SessionManager {
             }
         };
 
-        for (pane_id, fg_cmd, fg_argv) in fg_updates {
+        // Restore UndoGrace DB state for pre-existing grace panes that CloseSessionsBatch touched.
+        let mut grace_session_ids: HashSet<String> = HashSet::new();
+        for existing in &existing_grace_panes {
+            let still_in_grace = {
+                self.state
+                    .lock()
+                    .await
+                    .grace_pool
+                    .contains_key(&existing.pane_id)
+            };
+            if still_in_grace {
+                grace_session_ids.insert(existing.session_id.clone());
+                let _ = self
+                    .db
+                    .call(|reply| DbOp::MarkPaneState {
+                        pane_id: existing.pane_id.clone(),
+                        state: PaneState::UndoGrace,
+                        closed_at: Some(now),
+                        last_fg_cmd: existing.fg_cmd.clone(),
+                        last_fg_argv: existing.fg_argv.clone(),
+                        reply,
+                    })
+                    .await;
+            }
+        }
+
+        // Tear down idle persisted panes immediately and persist their fg metadata if any.
+        for idle in idle_panes_info {
             let _ = self
                 .db
                 .call(|reply| DbOp::MarkPaneState {
-                    pane_id,
+                    pane_id: idle.pane_id.clone(),
                     state: PaneState::Closed,
                     closed_at: Some(now),
-                    last_fg_cmd: fg_cmd,
-                    last_fg_argv: fg_argv,
+                    last_fg_cmd: idle.fg_cmd,
+                    last_fg_argv: idle.fg_argv,
+                    reply,
+                })
+                .await;
+            if let Some(pane) = self.state.lock().await.panes.remove(&idle.pane_id) {
+                pane.reader_task.abort();
+            }
+            ptys_to_teardown.push(idle.pty);
+        }
+
+        if !ptys_to_teardown.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for pty in ptys_to_teardown {
+                    pty.teardown();
+                }
+            })
+            .await;
+        }
+
+        // Keep active panes alive in grace_pool for `undo_grace_secs` so reopening Termon or
+        // pressing Ctrl+Shift+T within the grace window reattaches every running process live.
+        let expires_at_ms = now.saturating_add((undo_grace_secs * 1000) as i64);
+        for active in active_panes_info {
+            let command_name = active
+                .fg_cmd
+                .clone()
+                .or(active.cmd_text)
+                .unwrap_or_else(|| "active process".to_string());
+
+            let entered_grace = {
+                let mut st = self.state.lock().await;
+                if let Some(pane) = st.panes.get_mut(&active.pane_id) {
+                    pane.in_undo_grace = true;
+                    let weak_mgr = Arc::downgrade(self);
+                    let timer_pid = active.pane_id.clone();
+                    let timer_task = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(undo_grace_secs)).await;
+                        if let Some(mgr) = weak_mgr.upgrade() {
+                            mgr.finalize_grace_pane(&timer_pid, true).await;
+                        }
+                    });
+                    st.grace_pool.insert(
+                        active.pane_id.clone(),
+                        GraceEntry {
+                            session_id: active.session_id.clone(),
+                            fg_cmd: active.fg_cmd.clone(),
+                            fg_argv: active.fg_argv.clone(),
+                            timer_task,
+                        },
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if entered_grace {
+                grace_session_ids.insert(active.session_id.clone());
+                let _ = self
+                    .db
+                    .call(|reply| DbOp::MarkPaneState {
+                        pane_id: active.pane_id.clone(),
+                        state: PaneState::UndoGrace,
+                        closed_at: Some(now),
+                        last_fg_cmd: active.fg_cmd,
+                        last_fg_argv: active.fg_argv,
+                        reply,
+                    })
+                    .await;
+                self.emit_event(DaemonEvent::UndoGraceStarted {
+                    session_id: active.session_id,
+                    pane_id: active.pane_id,
+                    command_name,
+                    expires_at_ms,
+                });
+            }
+        }
+
+        // Keep sessions with live grace panes in SessionState::UndoGrace; remove fully closed ones.
+        {
+            let mut st = self.state.lock().await;
+            for sid in &persisted_ids {
+                if grace_session_ids.contains(sid) {
+                    if let Some(sess) = st.sessions.get_mut(sid) {
+                        sess.record.state = SessionState::UndoGrace;
+                        sess.record.closed_at = Some(now);
+                    }
+                } else {
+                    st.sessions.remove(sid);
+                }
+            }
+        }
+        for sid in &grace_session_ids {
+            let _ = self
+                .db
+                .call(|reply| DbOp::MarkSessionState {
+                    session_id: sid.clone(),
+                    state: SessionState::UndoGrace,
+                    closed_at: Some(now),
                     reply,
                 })
                 .await;
         }
-
-        let _ = tokio::task::spawn_blocking(move || {
-            for pty in ptys {
-                pty.teardown();
-            }
-        })
-        .await;
 
         for baselines in incognito_cleanup_list {
             spawn_incognito_ai_cleanup(baselines);
