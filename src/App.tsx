@@ -244,6 +244,18 @@ function paneStateFromRestored(rp: RestoredPaneData): PaneState {
   };
 }
 
+/**
+ * Shell-quote OS file paths dropped onto a Termon window (e.g. images dragged into `agy` / `claude`).
+ */
+export function formatDroppedPathsForShell(paths: string[]): string {
+  const safeRe = /^[A-Za-z0-9_./:@%+,-]+$/;
+  const quoted = paths
+    .map((raw) => raw.replace(/[\r\n\0]/g, "").trim())
+    .filter((p) => p.length > 0)
+    .map((p) => (safeRe.test(p) ? p : `'${p.replace(/'/g, "'\\''")}'`));
+  return quoted.length > 0 ? `${quoted.join(" ")} ` : "";
+}
+
 function openSessionFromLive(live: LiveSessionInfo): OpenSession {
   const panes: Record<string, PaneState> = {};
   for (const pane of live.panes) {
@@ -1554,6 +1566,35 @@ export function App() {
       );
     }
 
+    if (typeof ipc.onFilesDropped === "function") {
+      register(
+        ipc.onFilesDropped((event) => {
+          if (event.target_window && event.target_window !== windowLabelRef.current) {
+            return;
+          }
+          if (historyTabActiveRef.current || settingsTabActiveRef.current) {
+            return;
+          }
+          const formatted = formatDroppedPathsForShell(event.paths ?? []);
+          if (!formatted) return;
+          const activeId = activeSessionIdRef.current;
+          const active =
+            (activeId ? sessionsRef.current.find((s) => s.sessionId === activeId) : null) ??
+            sessionsRef.current[0] ??
+            null;
+          const paneId = active?.focusedPaneId ?? null;
+          if (!paneId) return;
+          const handle = paneHandlesRef.current.get(paneId);
+          if (handle) {
+            handle.paste(formatted);
+            handle.focus();
+          } else {
+            void ipc.ptyWrite(paneId, formatted).catch(() => {});
+          }
+        }),
+      );
+    }
+
     return () => {
       disposed = true;
       for (const unlisten of unlisteners) {
@@ -2054,22 +2095,42 @@ export function App() {
 
   const handlePasteToPane = useCallback(async (paneId: string | null) => {
     if (!paneId) return;
+    let text = "";
     try {
-      let text = "";
       if (typeof ipc.readClipboardText === "function") {
         text = await ipc.readClipboardText();
       } else if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
         text = await navigator.clipboard.readText();
       }
-      if (!text) return;
-      const handle = paneHandlesRef.current.get(paneId);
-      if (handle) {
-        handle.paste(text);
-      } else {
-        await ipc.ptyWrite(paneId, text);
+    } catch {
+      // Clipboard may hold non-text data (e.g. image/png on X11/Wayland)
+      text = "";
+    }
+
+    if (text) {
+      try {
+        const handle = paneHandlesRef.current.get(paneId);
+        if (handle) {
+          handle.paste(text);
+        } else {
+          await ipc.ptyWrite(paneId, text);
+        }
+      } catch {
+        // Ignore transient write error
+      }
+      return;
+    }
+
+    // No clipboard text: if the clipboard holds an image (e.g. screenshot copied for `agy` or
+    // `claude`), forward raw Ctrl+V (\x16) to the PTY just like Konsole so CLI tools attach it.
+    try {
+      const hasImage =
+        typeof ipc.clipboardHasImage === "function" ? await ipc.clipboardHasImage() : false;
+      if (hasImage) {
+        await ipc.ptyWrite(paneId, "\x16");
       }
     } catch {
-      // Clipboard read may be denied in restricted environments
+      // Ignore clipboard/PTY error
     }
   }, []);
 

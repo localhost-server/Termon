@@ -1,13 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import App from "../App";
+import App, { formatDroppedPathsForShell } from "../App";
 import {
   DaemonRpcError,
   type AdoptSessionsEvent,
   type Config,
   type DaemonEvent,
   type DetachSessionsEvent,
+  type FilesDroppedEvent,
   type FocusSessionEvent,
   type LiveSessionInfo,
   type OpenNewTabEvent,
@@ -119,6 +120,7 @@ const ipcMocks = vi.hoisted(() => {
     adoptSessions: new Set<(ev: AdoptSessionsEvent) => void>(),
     detachSessions: new Set<(ev: DetachSessionsEvent) => void>(),
     tabDropPreview: new Set<(ev: TabDropPreviewEvent) => void>(),
+    filesDropped: new Set<(ev: FilesDroppedEvent) => void>(),
   };
 
   return {
@@ -162,6 +164,8 @@ const ipcMocks = vi.hoisted(() => {
     completeCrossWindowTabDrag: vi.fn(),
     openFolderInFileManager: vi.fn(),
     openConfigFile: vi.fn(),
+    readClipboardText: vi.fn(),
+    clipboardHasImage: vi.fn(),
     ptyWrite: vi.fn(),
     onPtyData: vi.fn((handler: (ev: PtyDataEvent) => void) => {
       listeners.ptyData.add(handler);
@@ -203,6 +207,12 @@ const ipcMocks = vi.hoisted(() => {
       listeners.tabDropPreview.add(handler);
       return Promise.resolve(() => {
         listeners.tabDropPreview.delete(handler);
+      });
+    }),
+    onFilesDropped: vi.fn((handler: (ev: FilesDroppedEvent) => void) => {
+      listeners.filesDropped.add(handler);
+      return Promise.resolve(() => {
+        listeners.filesDropped.delete(handler);
       });
     }),
   };
@@ -253,6 +263,8 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       completeCrossWindowTabDrag: ipcMocks.completeCrossWindowTabDrag,
       openFolderInFileManager: ipcMocks.openFolderInFileManager,
       openConfigFile: ipcMocks.openConfigFile,
+      readClipboardText: ipcMocks.readClipboardText,
+      clipboardHasImage: ipcMocks.clipboardHasImage,
       ptyWrite: ipcMocks.ptyWrite,
       onPtyData: ipcMocks.onPtyData,
       onDaemonEvent: ipcMocks.onDaemonEvent,
@@ -261,6 +273,7 @@ vi.mock("../lib/ipc", async (importOriginal) => {
       onAdoptSessions: ipcMocks.onAdoptSessions,
       onDetachSessions: ipcMocks.onDetachSessions,
       onTabDropPreview: ipcMocks.onTabDropPreview,
+      onFilesDropped: ipcMocks.onFilesDropped,
     },
   };
 });
@@ -371,6 +384,9 @@ beforeEach(() => {
   ipcMocks.listeners.adoptSessions.clear();
   ipcMocks.listeners.detachSessions.clear();
   ipcMocks.listeners.tabDropPreview.clear();
+  ipcMocks.listeners.filesDropped.clear();
+  ipcMocks.readClipboardText.mockResolvedValue("");
+  ipcMocks.clipboardHasImage.mockResolvedValue(false);
   mockWindowState.closeHandler = null;
   mockWindowState.destroy.mockClear();
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
@@ -2111,5 +2127,52 @@ describe("App integration", () => {
       expect(rendered).toContain("msf6 > ");
     });
     expect(ipcMocks.attachPane).not.toHaveBeenCalled();
+  });
+
+  it("forwards raw Ctrl+V (\\x16) to PTY when clipboard holds an image so agy/claude can attach it", async () => {
+    const sess = makeLiveSession("sess-agy", "pane-agy", "/home/kali");
+    ipcMocks.createSession.mockResolvedValueOnce(sess);
+    ipcMocks.readClipboardText.mockResolvedValue("");
+    ipcMocks.clipboardHasImage.mockResolvedValue(true);
+
+    render(<App />);
+    await waitFor(() => expect(ipcMocks.createSession).toHaveBeenCalledTimes(1));
+
+    ipcMocks.ptyWrite.mockClear();
+    fireEvent.keyDown(window, { key: "v", ctrlKey: true });
+
+    await waitFor(() => {
+      expect(ipcMocks.clipboardHasImage).toHaveBeenCalledTimes(1);
+      expect(ipcMocks.ptyWrite).toHaveBeenCalledWith("pane-agy", "\x16");
+    });
+  });
+
+  it("shell-quotes dropped image/file paths and pastes them into the focused pane", async () => {
+    expect(
+      formatDroppedPathsForShell([
+        "/home/kali/screen.png",
+        "/home/kali/My Screenshots/bug's shot.png",
+      ]),
+    ).toBe("/home/kali/screen.png '/home/kali/My Screenshots/bug'\\''s shot.png' ");
+
+    const sess = makeLiveSession("sess-drop", "pane-drop", "/home/kali");
+    ipcMocks.createSession.mockResolvedValueOnce(sess);
+
+    render(<App />);
+    await waitFor(() => expect(ipcMocks.createSession).toHaveBeenCalledTimes(1));
+    mockTerminalState.pastes = [];
+
+    act(() => {
+      for (const listener of ipcMocks.listeners.filesDropped) {
+        listener({
+          target_window: "main",
+          paths: ["/home/kali/My Screenshots/error.png"],
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(mockTerminalState.pastes).toContain("'/home/kali/My Screenshots/error.png' ");
+    });
   });
 });
