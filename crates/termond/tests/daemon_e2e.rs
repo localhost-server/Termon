@@ -1230,10 +1230,11 @@ async fn window_batch_close_preserves_active_process_in_undo_grace_and_reattache
     wait_for_prompt_ready(&client, &pane_a).await;
     wait_for_prompt_ready(&client, &pane_b).await;
 
-    // Start a real long-running foreground command inside Session A and record its PID.
+    // Start a real long-running job inside Session A and record its PID.
+    // Note: keep a space after `$!` so interactive macOS bash 3.2 does not trigger `!` history expansion.
     let mut pid_guard = PidGuard::new();
     let launch_cmd = format!(
-        "sleep 30 & SPID=$!; echo $SPID > \"{}\"; echo LIVE_CHILD_READY; wait $SPID\n",
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; echo LIVE_CHILD_READY\n",
         pid_file.display()
     );
     client.send_pty(&pane_a, launch_cmd.as_bytes()).await;
