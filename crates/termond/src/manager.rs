@@ -12,8 +12,8 @@ use termon_core::capture::{compress_bytes, decompress_bytes};
 use termon_core::config::{load_config, save_config, Config, SmartResumeRule};
 use termon_core::db::{
     ClosedKind, ClosedStackEntry, CommandRecord, DbError, HistoryFilter, HistorySessionSummary,
-    PaneRecord, PaneState, ScrollbackSnapshot, SessionEventType, SessionInspection, SessionRecord,
-    SessionState, Store,
+    HistoryStatusFilter, PaneRecord, PaneState, ScrollbackSnapshot, SessionEventType,
+    SessionInspection, SessionRecord, SessionState, Store,
 };
 use termon_core::layout::{
     active_pane_ids, reinsert_pane, remove_pane, resize_split, split_pane, LayoutNode,
@@ -24,8 +24,9 @@ use termon_core::protocol::{
     RestoredPaneData, RestoredSessionData, UndoGraceInfo,
 };
 use termon_core::resume::{
-    delete_linked_ai_conversation, enrich_resume_argv_for_cwd, list_agy_conversation_ids_for_cwd,
-    list_claude_session_ids_for_cwd, suggest_resume, LinkedAiConversation,
+    delete_linked_ai_conversation, enrich_resume_argv_for_cwd, extract_fg_cmd_argv_from_shell_line,
+    list_agy_conversation_ids_for_cwd, list_claude_session_ids_for_cwd, suggest_resume,
+    LinkedAiConversation,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
@@ -131,6 +132,11 @@ enum DbOp {
         cwd: String,
         accessed_at: i64,
     },
+    UpdatePaneFgCmd {
+        pane_id: String,
+        last_fg_cmd: Option<String>,
+        last_fg_argv: Option<Vec<String>>,
+    },
     RecordSessionEvent {
         session_id: String,
         pane_id: Option<String>,
@@ -228,6 +234,11 @@ enum DbOp {
     },
     ListCrashedActiveSessions {
         reply: oneshot::Sender<Result<Vec<SessionRecord>, DbError>>,
+    },
+    DismissCrashedSessions {
+        session_ids: Vec<String>,
+        closed_at: i64,
+        reply: oneshot::Sender<Result<usize, DbError>>,
     },
     Flush {
         reply: oneshot::Sender<()>,
@@ -388,6 +399,14 @@ fn handle_db_op(store: &Store, op: DbOp) {
         } => {
             let _ = store.update_pane_cwd(&pane_id, &cwd, accessed_at);
         }
+        DbOp::UpdatePaneFgCmd {
+            pane_id,
+            last_fg_cmd,
+            last_fg_argv,
+        } => {
+            let _ =
+                store.update_pane_fg_cmd(&pane_id, last_fg_cmd.as_deref(), last_fg_argv.as_deref());
+        }
         DbOp::RecordSessionEvent {
             session_id,
             pane_id,
@@ -507,6 +526,13 @@ fn handle_db_op(store: &Store, op: DbOp) {
         DbOp::ListCrashedActiveSessions { reply } => {
             let _ = reply.send(store.list_crashed_active_sessions());
         }
+        DbOp::DismissCrashedSessions {
+            session_ids,
+            closed_at,
+            reply,
+        } => {
+            let _ = reply.send(store.dismiss_crashed_sessions(&session_ids, closed_at));
+        }
         DbOp::Flush { reply } => {
             let _ = reply.send(());
         }
@@ -600,7 +626,9 @@ impl SessionManager {
         let config_path = config_path.as_ref().to_path_buf();
 
         let store = Store::open(&db_path)?;
-        let _ = store.finalize_stale_undo_grace(now_unix_millis());
+        let startup_now = now_unix_millis();
+        let _ = store.finalize_stale_undo_grace(startup_now);
+        let _ = store.recover_crashed_state_on_startup(startup_now);
         let config = load_config(&config_path)?;
         let db = DbHandle::spawn(store)?;
 
@@ -804,6 +832,9 @@ impl SessionManager {
                 cols,
                 rows,
             } => self.restore_crashed_sessions(session_ids, cols, rows).await,
+            ClientRequest::DismissCrashedSessions { session_ids } => {
+                self.dismiss_crashed_sessions(session_ids).await
+            }
             ClientRequest::GetConfig => {
                 let config = self.state.lock().await.config.clone();
                 DaemonResponse::Config { config }
@@ -3300,9 +3331,23 @@ impl SessionManager {
         let (pty, rx) = PtyHandle::spawn(pane_rec.id.clone(), &launch_spec, cols, rows)
             .map_err(|e| e.to_string())?;
 
-        let smart_resume = if let Some(ref fg_cmd) = pane_rec.last_fg_cmd {
+        let resolved_fg: Option<(String, Vec<String>)> =
+            if let Some(ref fg_cmd) = pane_rec.last_fg_cmd {
+                Some((
+                    fg_cmd.clone(),
+                    pane_rec.last_fg_argv.clone().unwrap_or_default(),
+                ))
+            } else {
+                previous_commands
+                    .iter()
+                    .rev()
+                    .find(|c| c.ended_at.is_none() || c.was_fg_at_close)
+                    .and_then(|c| extract_fg_cmd_argv_from_shell_line(&c.command_text))
+            };
+
+        let smart_resume = if let Some((fg_cmd, raw_argv)) = resolved_fg {
             let cmd_clone = fg_cmd.clone();
-            let raw_argv = pane_rec.last_fg_argv.clone().unwrap_or_default();
+            let raw_argv_fallback = raw_argv.clone();
             let cwd_for_resume = effective_cwd.clone();
             let (already_running, enriched_argv) = tokio::task::spawn_blocking(move || {
                 let running = is_command_running(&cmd_clone);
@@ -3310,8 +3355,8 @@ impl SessionManager {
                 (running, enriched)
             })
             .await
-            .unwrap_or_else(|_| (false, pane_rec.last_fg_argv.clone().unwrap_or_default()));
-            suggest_resume(fg_cmd, &enriched_argv, already_running, &filtered_rules)
+            .unwrap_or((false, raw_argv_fallback));
+            suggest_resume(&fg_cmd, &enriched_argv, already_running, &filtered_rules)
         } else {
             None
         };
@@ -3518,13 +3563,107 @@ impl SessionManager {
         DaemonResponse::SessionsRestored { sessions }
     }
 
-    async fn list_history(&self, filter: HistoryFilter) -> DaemonResponse {
+    async fn dismiss_crashed_sessions(&self, session_ids: Vec<String>) -> DaemonResponse {
+        let targets: Vec<String> = {
+            let live_ids: HashSet<String> = {
+                let st = self.state.lock().await;
+                st.sessions.keys().cloned().collect()
+            };
+            if session_ids.is_empty() {
+                match self.crashed_sessions_not_live().await {
+                    Ok(list) => list.into_iter().map(|s| s.id).collect(),
+                    Err(err) => return err_resp("db_error", err.to_string()),
+                }
+            } else {
+                session_ids
+                    .into_iter()
+                    .filter(|id| !live_ids.contains(id))
+                    .collect()
+            }
+        };
+
+        if targets.is_empty() {
+            return DaemonResponse::Ack;
+        }
+
+        let now = now_unix_millis();
         match self
             .db
-            .call(|reply| DbOp::ListHistorySessions { filter, reply })
+            .call(|reply| DbOp::DismissCrashedSessions {
+                session_ids: targets,
+                closed_at: now,
+                reply,
+            })
             .await
         {
-            Ok(sessions) => DaemonResponse::HistoryList { sessions },
+            Ok(_) => {
+                self.emit_event(DaemonEvent::HistoryChanged);
+                DaemonResponse::Ack
+            }
+            Err(err) => err_resp("db_error", err.to_string()),
+        }
+    }
+
+    async fn list_history(&self, filter: HistoryFilter) -> DaemonResponse {
+        let requested_status = filter.status;
+        let requested_limit = filter.limit;
+        let mut db_filter = filter;
+        if matches!(
+            requested_status,
+            HistoryStatusFilter::Open | HistoryStatusFilter::Closed
+        ) {
+            db_filter.status = HistoryStatusFilter::All;
+            db_filter.limit = None;
+        }
+
+        match self
+            .db
+            .call(|reply| DbOp::ListHistorySessions {
+                filter: db_filter,
+                reply,
+            })
+            .await
+        {
+            Ok(mut sessions) => {
+                let live_active_ids: HashSet<String> = {
+                    let st = self.state.lock().await;
+                    st.sessions
+                        .iter()
+                        .filter(|(_, s)| s.record.state == SessionState::Active)
+                        .map(|(id, _)| id.clone())
+                        .collect()
+                };
+
+                // Reconcile any crashed DB `active` rows not backed by a live daemon session so
+                // History never falsely displays dead sessions as "Open".
+                for summary in &mut sessions {
+                    if summary.session.state == SessionState::Active
+                        && !live_active_ids.contains(&summary.session.id)
+                    {
+                        summary.session.state = SessionState::Closed;
+                        summary.closed_pane_count = summary
+                            .closed_pane_count
+                            .saturating_add(summary.active_pane_count);
+                        summary.active_pane_count = 0;
+                    }
+                }
+
+                match requested_status {
+                    HistoryStatusFilter::Open => {
+                        sessions.retain(|s| s.session.state == SessionState::Active);
+                    }
+                    HistoryStatusFilter::Closed => {
+                        sessions.retain(|s| s.session.state != SessionState::Active);
+                    }
+                    HistoryStatusFilter::All | HistoryStatusFilter::Failed => {}
+                }
+
+                if let Some(limit) = requested_limit {
+                    sessions.truncate(limit);
+                }
+
+                DaemonResponse::HistoryList { sessions }
+            }
             Err(err) => err_resp("db_error", err.to_string()),
         }
     }
@@ -3535,7 +3674,33 @@ impl SessionManager {
             .call(|reply| DbOp::InspectSession { session_id, reply })
             .await
         {
-            Ok(inspection) => DaemonResponse::SessionInspection { inspection },
+            Ok(mut inspection) => {
+                if let Some(ref mut insp) = inspection {
+                    let (session_live, live_pane_ids): (bool, HashSet<String>) = {
+                        let st = self.state.lock().await;
+                        let s_live = st
+                            .sessions
+                            .get(&insp.session.id)
+                            .is_some_and(|s| s.record.state == SessionState::Active);
+                        let p_ids = st
+                            .panes
+                            .iter()
+                            .filter(|(_, p)| p.session_id == insp.session.id && !p.in_undo_grace)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        (s_live, p_ids)
+                    };
+                    if insp.session.state == SessionState::Active && !session_live {
+                        insp.session.state = SessionState::Closed;
+                    }
+                    for pane in &mut insp.panes {
+                        if pane.state == PaneState::Active && !live_pane_ids.contains(&pane.id) {
+                            pane.state = PaneState::Closed;
+                        }
+                    }
+                }
+                DaemonResponse::SessionInspection { inspection }
+            }
             Err(err) => err_resp("db_error", err.to_string()),
         }
     }
@@ -3762,38 +3927,99 @@ impl SessionManager {
     }
 
     async fn checkpoint_all_active_panes(&self) {
-        let raw_snapshots: Vec<(String, String, i64, String)> = {
+        struct PaneCheckpointInput {
+            pane_id: String,
+            cwd: String,
+            line_count: i64,
+            raw_text: String,
+            shell_pid: Option<u32>,
+            tty_fg_pgrp: Option<i32>,
+            current_cmd_text: Option<String>,
+        }
+
+        let raw_snapshots: Vec<PaneCheckpointInput> = {
             let st = self.state.lock().await;
             st.panes
                 .values()
-                .filter(|p| !p.incognito)
+                .filter(|p| !p.incognito && !p.in_undo_grace)
                 .map(|p| {
                     let (line_count, raw_text) = p.tracker.scrollback_snapshot_raw();
-                    (
-                        p.pane_id.clone(),
-                        p.tracker.cwd().to_string(),
+                    PaneCheckpointInput {
+                        pane_id: p.pane_id.clone(),
+                        cwd: p.tracker.cwd().to_string(),
                         line_count,
                         raw_text,
-                    )
+                        shell_pid: p.pty.shell_pid(),
+                        tty_fg_pgrp: p.pty.tty_fg_pgrp(),
+                        current_cmd_text: p.current_command_text.clone(),
+                    }
                 })
                 .collect()
         };
 
         let now = now_unix_millis();
-        for (pane_id, cwd, line_count, raw_text) in raw_snapshots {
+        for item in raw_snapshots {
+            let fallback_cwd = item.cwd.clone();
+            let fallback_cmd_text = item.current_cmd_text.clone();
+            let (effective_cwd, fg_cmd, fg_argv) = if let Some(pid) = item.shell_pid {
+                let tty_pgrp = item.tty_fg_pgrp;
+                tokio::task::spawn_blocking(move || {
+                    let snap = inspect_shell_process(pid, tty_pgrp);
+                    let eff_cwd = snap
+                        .cwd
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(fallback_cwd);
+                    if let Some(cmd) = snap.fg_cmd {
+                        let enriched = enrich_resume_argv_for_cwd(&cmd, &snap.fg_argv, &eff_cwd);
+                        let argv = if !enriched.is_empty() {
+                            Some(enriched)
+                        } else if !snap.fg_argv.is_empty() {
+                            Some(snap.fg_argv)
+                        } else {
+                            None
+                        };
+                        (eff_cwd, Some(cmd), argv)
+                    } else if let Some((cmd, raw_argv)) = fallback_cmd_text
+                        .as_deref()
+                        .and_then(extract_fg_cmd_argv_from_shell_line)
+                    {
+                        let enriched = enrich_resume_argv_for_cwd(&cmd, &raw_argv, &eff_cwd);
+                        let argv = if !enriched.is_empty() {
+                            Some(enriched)
+                        } else {
+                            Some(raw_argv)
+                        };
+                        (eff_cwd, Some(cmd), argv)
+                    } else {
+                        (eff_cwd, None, None)
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| (item.cwd.clone(), None, None))
+            } else {
+                (item.cwd.clone(), None, None)
+            };
+
             self.db
                 .send_fire_and_forget(DbOp::UpdatePaneCwd {
-                    pane_id: pane_id.clone(),
-                    cwd,
+                    pane_id: item.pane_id.clone(),
+                    cwd: effective_cwd,
                     accessed_at: now,
                 })
                 .await;
-            if let Ok(ansi_blob) = compress_bytes(raw_text.as_bytes()) {
+            self.db
+                .send_fire_and_forget(DbOp::UpdatePaneFgCmd {
+                    pane_id: item.pane_id.clone(),
+                    last_fg_cmd: fg_cmd,
+                    last_fg_argv: fg_argv,
+                })
+                .await;
+            if let Ok(ansi_blob) = compress_bytes(item.raw_text.as_bytes()) {
                 self.db
                     .send_fire_and_forget(DbOp::SaveScrollbackSnapshot {
-                        pane_id,
+                        pane_id: item.pane_id,
                         captured_at: now,
-                        line_count,
+                        line_count: item.line_count,
                         ansi_blob,
                     })
                     .await;
@@ -3997,6 +4223,20 @@ impl SessionManager {
                     }
                 }
 
+                if !incognito {
+                    if let Some((fg_cmd, fg_argv)) =
+                        extract_fg_cmd_argv_from_shell_line(&command_text)
+                    {
+                        self.db
+                            .send_fire_and_forget(DbOp::UpdatePaneFgCmd {
+                                pane_id: pane_id.to_string(),
+                                last_fg_cmd: Some(fg_cmd),
+                                last_fg_argv: Some(fg_argv),
+                            })
+                            .await;
+                    }
+                }
+
                 self.emit_event(DaemonEvent::CommandStarted {
                     session_id: session_id.to_string(),
                     pane_id: pane_id.to_string(),
@@ -4051,6 +4291,13 @@ impl SessionManager {
                             })
                             .await;
                     }
+                    self.db
+                        .send_fire_and_forget(DbOp::UpdatePaneFgCmd {
+                            pane_id: pane_id.to_string(),
+                            last_fg_cmd: None,
+                            last_fg_argv: None,
+                        })
+                        .await;
                 }
 
                 self.emit_event(DaemonEvent::CommandFinished {

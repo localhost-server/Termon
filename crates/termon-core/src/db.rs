@@ -1,5 +1,8 @@
 use crate::layout::{active_pane_ids, remove_pane, LayoutNode, SplitDirection};
-use crate::resume::{extract_linked_ai_conversation, LinkedAiConversation};
+use crate::resume::{
+    enrich_resume_argv_for_cwd, extract_fg_cmd_argv_from_shell_line,
+    extract_linked_ai_conversation, LinkedAiConversation,
+};
 use rusqlite::{
     params, params_from_iter, types::Value, Connection, OptionalExtension, Row, Transaction,
 };
@@ -612,6 +615,25 @@ impl Store {
         ensure_row_found(changed, || format!("pane `{pane_id}`"))
     }
 
+    /// Update a pane's `last_fg_cmd` and `last_fg_argv` in place while it is running so crash
+    /// recovery (after OOM/SIGKILL/reboot) knows which foreground command (e.g. `agy`, `claude`)
+    /// was active without altering pane lifecycle `state`.
+    pub fn update_pane_fg_cmd(
+        &self,
+        pane_id: &str,
+        last_fg_cmd: Option<&str>,
+        last_fg_argv: Option<&[String]>,
+    ) -> Result<()> {
+        let argv_json = last_fg_argv.map(serde_json::to_string).transpose()?;
+        let changed = self.conn.execute(
+            "UPDATE panes
+             SET last_fg_cmd = ?2, last_fg_argv = ?3
+             WHERE id = ?1",
+            params![pane_id, last_fg_cmd, argv_json],
+        )?;
+        ensure_row_found(changed, || format!("pane `{pane_id}`"))
+    }
+
     /// Update a pane's `last_cwd` and `last_accessed_at` timestamp.
     pub fn update_pane_cwd(&self, pane_id: &str, cwd: &str, accessed_at: i64) -> Result<()> {
         let changed = self.conn.execute(
@@ -1074,6 +1096,159 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Backfill `last_fg_cmd`/`last_fg_argv` for crashed `active` panes left over from a previous
+    /// daemon run (e.g., OOM kill or reboot) from their latest unfinished command, enrich AI CLI
+    /// arguments with exact conversation IDs, and mark interrupted commands as ended so History
+    /// does not report them as running forever.
+    pub fn recover_crashed_state_on_startup(&self, now: i64) -> Result<usize> {
+        struct CrashedPaneRow {
+            id: String,
+            last_cwd: String,
+            last_accessed_at: i64,
+            last_fg_cmd: Option<String>,
+            last_fg_argv: Option<Vec<String>>,
+        }
+
+        let crashed_panes: Vec<CrashedPaneRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, last_cwd, last_accessed_at, last_fg_cmd, last_fg_argv
+                 FROM panes
+                 WHERE state = 'active'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let last_cwd: String = row.get(1)?;
+                let last_accessed_at: i64 = row.get(2)?;
+                let last_fg_cmd: Option<String> = row.get(3)?;
+                let last_fg_argv_raw: Option<String> = row.get(4)?;
+                Ok((
+                    id,
+                    last_cwd,
+                    last_accessed_at,
+                    last_fg_cmd,
+                    last_fg_argv_raw,
+                ))
+            })?;
+            let mut list = Vec::new();
+            for r in rows {
+                let (id, last_cwd, last_accessed_at, last_fg_cmd, argv_raw) = r?;
+                let last_fg_argv = decode_optional_argv(argv_raw)?;
+                list.push(CrashedPaneRow {
+                    id,
+                    last_cwd,
+                    last_accessed_at,
+                    last_fg_cmd,
+                    last_fg_argv,
+                });
+            }
+            list
+        };
+
+        if crashed_panes.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut recovered = 0usize;
+
+        for CrashedPaneRow {
+            id: pane_id,
+            last_cwd,
+            last_accessed_at,
+            last_fg_cmd: existing_cmd,
+            last_fg_argv: existing_argv,
+        } in crashed_panes
+        {
+            let latest_unfinished: Option<(i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, command_text
+                     FROM commands
+                     WHERE pane_id = ?1 AND ended_at IS NULL
+                     ORDER BY started_at DESC, id DESC
+                     LIMIT 1",
+                )?;
+                stmt.query_row(params![&pane_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?
+            };
+
+            let resolved: Option<(String, Vec<String>)> = match existing_cmd {
+                Some(cmd) => {
+                    let argv = existing_argv.unwrap_or_default();
+                    let enriched = enrich_resume_argv_for_cwd(&cmd, &argv, &last_cwd);
+                    Some((cmd, if enriched.is_empty() { argv } else { enriched }))
+                }
+                None => latest_unfinished.as_ref().and_then(|(_, cmd_text)| {
+                    let (cmd, argv) = extract_fg_cmd_argv_from_shell_line(cmd_text)?;
+                    let enriched = enrich_resume_argv_for_cwd(&cmd, &argv, &last_cwd);
+                    Some((cmd, if enriched.is_empty() { argv } else { enriched }))
+                }),
+            };
+
+            if let Some((cmd, argv)) = resolved {
+                let argv_json = (!argv.is_empty())
+                    .then(|| serde_json::to_string(&argv))
+                    .transpose()?;
+                tx.execute(
+                    "UPDATE panes SET last_fg_cmd = ?2, last_fg_argv = ?3 WHERE id = ?1",
+                    params![&pane_id, cmd, argv_json],
+                )?;
+                if let Some((cmd_id, _)) = latest_unfinished {
+                    tx.execute(
+                        "UPDATE commands SET was_fg_at_close = 1 WHERE id = ?1",
+                        params![cmd_id],
+                    )?;
+                }
+                recovered += 1;
+            }
+
+            let ended_at = if last_accessed_at > 0 {
+                last_accessed_at
+            } else {
+                now
+            };
+            tx.execute(
+                "UPDATE commands
+                 SET ended_at = ?2
+                 WHERE pane_id = ?1 AND ended_at IS NULL",
+                params![&pane_id, ended_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(recovered)
+    }
+
+    /// Dismiss crashed (non-live `active`) sessions by marking them and their non-live panes as
+    /// `closed` while preserving `last_fg_cmd` / `last_fg_argv` for future History reopen.
+    pub fn dismiss_crashed_sessions(
+        &self,
+        session_ids: &[String],
+        closed_at: i64,
+    ) -> Result<usize> {
+        if session_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        for sid in session_ids {
+            tx.execute(
+                "UPDATE panes
+                 SET state = 'closed', closed_at = COALESCE(closed_at, ?2)
+                 WHERE session_id = ?1 AND state = 'active'",
+                params![sid, closed_at],
+            )?;
+            let changed = tx.execute(
+                "UPDATE sessions
+                 SET state = 'closed', closed_at = COALESCE(closed_at, ?2)
+                 WHERE id = ?1 AND state = 'active'",
+                params![sid, closed_at],
+            )?;
+            updated += changed;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     fn collect_unreferenced_ai_links<F>(&self, is_deleted: F) -> Result<Vec<LinkedAiConversation>>

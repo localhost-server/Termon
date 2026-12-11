@@ -90,7 +90,7 @@ impl PtyHandle {
             })
             .map_err(|err| PtyError::Pty(err.to_string()))?;
 
-        let mut cmd = launch_spec.to_command_builder();
+        let mut cmd = build_pty_command(&pane_id, launch_spec);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
@@ -230,6 +230,115 @@ impl PtyHandle {
             }
         }
     }
+}
+
+/// Build the `portable_pty::CommandBuilder` for spawning a pane shell.
+///
+/// On Linux systems running a systemd user manager, each pane is launched inside its own
+/// transient systemd user scope (`systemd-run --user --scope --quiet --collect`) so `systemd-oomd`
+/// evaluates memory pressure per tab instead of killing `termond` and every open terminal at once.
+fn build_pty_command(pane_id: &str, launch_spec: &ShellLaunchSpec) -> portable_pty::CommandBuilder {
+    #[cfg(target_os = "linux")]
+    if let Some(systemd_run) = linux_systemd_run_for_pane() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let seq = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let short_id: String = pane_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        let unit_tag = if short_id.is_empty() {
+            "pane".to_string()
+        } else {
+            short_id
+        };
+        let unit_name = format!("termon-pane-{unit_tag}-{}-{seq}", std::process::id());
+
+        let mut cmd = portable_pty::CommandBuilder::new(systemd_run);
+        cmd.arg("--user");
+        cmd.arg("--scope");
+        cmd.arg("--quiet");
+        cmd.arg("--collect");
+        cmd.arg(format!("--unit={unit_name}"));
+        cmd.arg(format!("--description=Termon Pane {unit_tag}"));
+        cmd.arg("--");
+        cmd.arg(&launch_spec.program);
+        for arg in &launch_spec.args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&launch_spec.cwd);
+        for key in &launch_spec.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, val) in &launch_spec.env_set {
+            cmd.env(key, val);
+        }
+        return cmd;
+    }
+
+    let _ = pane_id;
+    launch_spec.to_command_builder()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_systemd_run_for_pane() -> Option<&'static std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+
+    static SYSTEMD_RUN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    SYSTEMD_RUN
+        .get_or_init(|| {
+            if std::env::var_os("TERMON_DISABLE_SYSTEMD_SCOPE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                return None;
+            }
+            let has_user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                .is_some_and(|v| !v.is_empty())
+                || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| {
+                    let base = PathBuf::from(dir);
+                    base.join("bus").exists() || base.join("systemd/private").exists()
+                });
+            if !has_user_bus {
+                return None;
+            }
+
+            let candidate = [
+                Path::new("/usr/bin/systemd-run"),
+                Path::new("/bin/systemd-run"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join("systemd-run"))
+                        .find(|p| p.is_file())
+                })
+            })?;
+
+            let probe_ok = Command::new(&candidate)
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--",
+                    "/bin/true",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+
+            probe_ok.then_some(candidate)
+        })
+        .as_ref()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

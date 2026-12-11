@@ -707,3 +707,274 @@ fn quote_arg_if_needed(arg: &str) -> String {
     let escaped = arg.replace('\'', "'\\''");
     format!("'{escaped}'")
 }
+
+/// Extract the foreground command name and `argv` from a recorded shell command line such as
+/// `cd /path && agy --resume <id>` or `OUTREACH_AUTOSTART=1 python3 -u script.py`.
+///
+/// Splits on unquoted command separators (`&&`, `||`, `;`), inspects the final command segment,
+/// strips leading `KEY=VAL` env assignments and `env`/`exec`/`command` wrappers, and ignores
+/// trivial shell builtins (`cd`, `export`, `set`, `exit`, `clear`, etc.).
+pub fn extract_fg_cmd_argv_from_shell_line(cmd_text: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = cmd_text.trim();
+    if trimmed.is_empty() || contains_control_char(trimmed) {
+        return None;
+    }
+
+    let segment = last_shell_command_segment(trimmed)?;
+    let tokens = split_shell_words(segment);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
+        }
+        if matches!(tok, "exec" | "command" | "builtin" | "nohup") {
+            idx += 1;
+            continue;
+        }
+        if tok == "env" {
+            idx += 1;
+            while idx < tokens.len() {
+                let arg = tokens[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if arg == "-u" || arg == "-C" {
+                    idx = (idx + 2).min(tokens.len());
+                    continue;
+                }
+                if arg.starts_with('-') || is_env_assignment(arg) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if idx >= tokens.len() {
+        return None;
+    }
+
+    let argv = tokens[idx..].to_vec();
+    let base = strip_exe_suffix(command_basename(&argv[0])).to_ascii_lowercase();
+    if base.is_empty() || is_trivial_shell_builtin(&base) {
+        return None;
+    }
+
+    Some((base, argv))
+}
+
+fn last_shell_command_segment(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut seg_start = 0usize;
+    let mut last_non_empty: Option<&str> = None;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let sep_len = if b == b';' {
+                1
+            } else if (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+                || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
+            {
+                2
+            } else {
+                0
+            };
+            if sep_len > 0 {
+                let seg = input[seg_start..i].trim();
+                if !seg.is_empty() {
+                    last_non_empty = Some(seg);
+                }
+                i += sep_len;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let tail = input[seg_start..].trim();
+    if !tail.is_empty() {
+        last_non_empty = Some(tail);
+    }
+    last_non_empty
+}
+
+fn split_shell_words(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in segment.chars() {
+        if escaped {
+            current.push(ch);
+            has_token = true;
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            escaped = true;
+            has_token = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            has_token = true;
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            has_token = true;
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if has_token {
+                out.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+            continue;
+        }
+        current.push(ch);
+        has_token = true;
+    }
+
+    if has_token {
+        out.push(current);
+    }
+    out
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_trivial_shell_builtin(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "cd" | "export"
+            | "set"
+            | "unset"
+            | "alias"
+            | "unalias"
+            | "source"
+            | "."
+            | "exit"
+            | "logout"
+            | "clear"
+            | "cls"
+            | "history"
+            | "pwd"
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "return"
+            | "bg"
+            | "fg"
+            | "jobs"
+            | "wait"
+            | "kill"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_fg_cmd_handles_compound_and_ai_cli_lines() {
+        assert_eq!(
+            extract_fg_cmd_argv_from_shell_line(
+                "cd /home/kali/Documents/MyProjects/PHPVulSoltest && agy --resume d76a95a6-16c6-4ea8-84b0-8ccdea997386"
+            ),
+            Some((
+                "agy".to_string(),
+                vec![
+                    "agy".to_string(),
+                    "--resume".to_string(),
+                    "d76a95a6-16c6-4ea8-84b0-8ccdea997386".to_string(),
+                ],
+            ))
+        );
+
+        assert_eq!(
+            extract_fg_cmd_argv_from_shell_line(
+                "agy --conversation=36b51f6d-27fb-45c4-9cf4-dd9b43f8af74"
+            ),
+            Some((
+                "agy".to_string(),
+                vec![
+                    "agy".to_string(),
+                    "--conversation=36b51f6d-27fb-45c4-9cf4-dd9b43f8af74".to_string(),
+                ],
+            ))
+        );
+
+        assert_eq!(
+            extract_fg_cmd_argv_from_shell_line("agy"),
+            Some(("agy".to_string(), vec!["agy".to_string()]))
+        );
+
+        assert_eq!(
+            extract_fg_cmd_argv_from_shell_line(
+                "OUTREACH_AUTOSTART=1 python3 -u \"/tmp/my script.py\""
+            ),
+            Some((
+                "python3".to_string(),
+                vec![
+                    "python3".to_string(),
+                    "-u".to_string(),
+                    "/tmp/my script.py".to_string(),
+                ],
+            ))
+        );
+
+        assert_eq!(extract_fg_cmd_argv_from_shell_line("cd /tmp"), None);
+        assert_eq!(extract_fg_cmd_argv_from_shell_line("export FOO=1"), None);
+    }
+}

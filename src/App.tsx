@@ -569,6 +569,19 @@ export function App() {
       const next = updater(sessionsRef.current);
       sessionsRef.current = next;
       setSessions(next);
+      if (autoResumedPanesRef.current.size > 0) {
+        const livePaneIds = new Set<string>();
+        for (const sess of next) {
+          for (const pid of Object.keys(sess.panes)) {
+            livePaneIds.add(pid);
+          }
+        }
+        for (const pid of autoResumedPanesRef.current) {
+          if (!livePaneIds.has(pid)) {
+            autoResumedPanesRef.current.delete(pid);
+          }
+        }
+      }
       const nextOrder = reconcileTabOrder(
         tabOrderRef.current,
         next.map((s) => s.sessionId),
@@ -2054,6 +2067,19 @@ export function App() {
     }
   }, [crashedSessions, openRestoredSessions, refreshClosedStack]);
 
+  const handleDismissCrashedSessions = useCallback(async () => {
+    const ids = crashedSessions.map((s) => s.id);
+    setCrashedSessions([]);
+    if (ids.length === 0) return;
+    try {
+      if (typeof ipc.dismissCrashedSessions === "function") {
+        await ipc.dismissCrashedSessions(ids);
+      }
+    } catch {
+      // Ignore transient daemon error when dismissing crash banner
+    }
+  }, [crashedSessions]);
+
   const handleToggleZoom = useCallback(
     (explicitSessionId?: string | null, explicitPaneId?: string | null) => {
       const targetSession = explicitSessionId
@@ -2708,29 +2734,6 @@ export function App() {
   // HistoryTab handlers
   // -------------------------------------------------------------------------
 
-  const handleJumpToOpenSession = useCallback(
-    async (sessionId: string, paneId?: string | null) => {
-      const local = sessionsRef.current.find((s) => s.sessionId === sessionId);
-      if (local) {
-        updateActiveSessionId(sessionId);
-        setHistoryTabActive(false);
-        setSettingsTabActive(false);
-        const targetPaneId =
-          paneId && containsPane(local.layout, paneId) ? paneId : local.focusedPaneId;
-        if (targetPaneId) {
-          handleFocusPane(sessionId, targetPaneId);
-        }
-        return;
-      }
-      const focused = await ipc.focusOpenSession(sessionId);
-      if (!focused) {
-        // Session is live in termond but not currently mounted in any window -> adopt it live here
-        await adoptLiveSessions([sessionId], sessionId);
-      }
-    },
-    [adoptLiveSessions, handleFocusPane, updateActiveSessionId],
-  );
-
   const handleReopenHistorySession = useCallback(
     async (sessionId: string, cwdOverride?: string | null) => {
       const existingOpen = sessionsRef.current.find((s) => s.sessionId === sessionId);
@@ -2752,6 +2755,32 @@ export function App() {
       void refreshClosedStack();
     },
     [handleNewTab, openRestoredSessions, refreshClosedStack, selectSessionTab],
+  );
+
+  const handleJumpToOpenSession = useCallback(
+    async (sessionId: string, paneId?: string | null) => {
+      const local = sessionsRef.current.find((s) => s.sessionId === sessionId);
+      if (local) {
+        updateActiveSessionId(sessionId);
+        setHistoryTabActive(false);
+        setSettingsTabActive(false);
+        const targetPaneId =
+          paneId && containsPane(local.layout, paneId) ? paneId : local.focusedPaneId;
+        if (targetPaneId) {
+          handleFocusPane(sessionId, targetPaneId);
+        }
+        return;
+      }
+      const focused = await ipc.focusOpenSession(sessionId);
+      if (!focused) {
+        // Session may be live in termond (adopt it) or crashed/closed (restore it cleanly).
+        const adopted = await adoptLiveSessions([sessionId], sessionId);
+        if (adopted === 0) {
+          await handleReopenHistorySession(sessionId);
+        }
+      }
+    },
+    [adoptLiveSessions, handleFocusPane, handleReopenHistorySession, updateActiveSessionId],
   );
 
   const handleReopenHistorySplit = useCallback(
@@ -2889,7 +2918,9 @@ export function App() {
             <button
               type="button"
               className="crash-banner__btn crash-banner__btn--ghost"
-              onClick={() => setCrashedSessions([])}
+              onClick={() => {
+                void handleDismissCrashedSessions();
+              }}
             >
               Dismiss
             </button>

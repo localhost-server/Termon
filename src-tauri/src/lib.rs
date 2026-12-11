@@ -1225,9 +1225,106 @@ async fn connect_ipc(endpoint: &str) -> std::io::Result<Stream> {
     Stream::connect(name).await
 }
 
+#[cfg(target_os = "linux")]
+fn probe_linux_systemd_run_daemon() -> Option<(PathBuf, bool)> {
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<Option<(PathBuf, bool)>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            if std::env::var_os("TERMON_DISABLE_SYSTEMD_SCOPE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                return None;
+            }
+            let has_user_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                .is_some_and(|v| !v.is_empty())
+                || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| {
+                    let base = PathBuf::from(dir);
+                    base.join("bus").exists() || base.join("systemd/private").exists()
+                });
+            if !has_user_bus {
+                return None;
+            }
+
+            let candidate = [
+                Path::new("/usr/bin/systemd-run"),
+                Path::new("/bin/systemd-run"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| find_in_path_bin("systemd-run"))?;
+
+            let avoid_ok = std::process::Command::new(&candidate)
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "-p",
+                    "ManagedOOMPreference=avoid",
+                    "--",
+                    "/bin/true",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if avoid_ok {
+                return Some((candidate, true));
+            }
+
+            let basic_ok = std::process::Command::new(&candidate)
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--",
+                    "/bin/true",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            basic_ok.then_some((candidate, false))
+        })
+        .clone()
+}
+
 fn spawn_termond_detached(endpoint: &str) -> Result<(), String> {
     let bin = discover_termond_binary();
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = if let Some((systemd_run, supports_oom_avoid)) = probe_linux_systemd_run_daemon()
+    {
+        static DAEMON_SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = DAEMON_SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unit_name = format!("termon-daemon-{}-{seq}", std::process::id());
+        let mut c = std::process::Command::new(systemd_run);
+        c.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            &format!("--unit={unit_name}"),
+            "--description=Termon Background Daemon",
+        ]);
+        if supports_oom_avoid {
+            c.args(["-p", "ManagedOOMPreference=avoid"]);
+        }
+        c.arg("--").arg(&bin);
+        c
+    } else {
+        std::process::Command::new(&bin)
+    };
+
+    #[cfg(not(target_os = "linux"))]
     let mut cmd = std::process::Command::new(&bin);
+
     cmd.arg("--endpoint")
         .arg(endpoint)
         .stdin(Stdio::null())

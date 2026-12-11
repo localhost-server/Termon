@@ -1365,3 +1365,241 @@ async fn window_batch_close_preserves_active_process_in_undo_grace_and_reattache
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn crash_recovery_resumes_agy_and_claude_and_reconciles_history() {
+    use termon_core::db::HistoryStatusFilter;
+    use termon_core::resume::ResumeKind;
+
+    let dir = TempDirGuard::new("e2e-crash-ai-resume");
+    let db_path = dir.path().join("termon.db");
+    let config_path = dir.path().join("config.toml");
+
+    // Seed two crashed sessions in SQLite as if `termond` was SIGKILLed / OOM-killed while
+    // `agy` and `claude` were running (with `last_fg_cmd = None` and unfinished command rows).
+    {
+        let store = Store::open(&db_path).expect("open seed store");
+        let now = 1_796_970_000_000_i64;
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        store
+            .create_session(
+                "crashed-sess-agy",
+                "agy project",
+                &LayoutNode::leaf("crashed-pane-agy"),
+                Some("crashed-pane-agy"),
+                now - 60_000,
+            )
+            .expect("seed agy session");
+        store
+            .create_pane(
+                "crashed-pane-agy",
+                "crashed-sess-agy",
+                None,
+                None,
+                None,
+                "/bin/sh",
+                &cwd,
+                now - 60_000,
+            )
+            .expect("seed agy pane");
+        store
+            .insert_command_start(
+                "crashed-pane-agy",
+                "crashed-sess-agy",
+                &cwd,
+                "cd /tmp && agy --resume 11111111-2222-3333-4444-555555555555",
+                now - 30_000,
+                Some(1),
+            )
+            .expect("seed unfinished agy command");
+
+        store
+            .create_session(
+                "crashed-sess-claude",
+                "claude project",
+                &LayoutNode::leaf("crashed-pane-claude"),
+                Some("crashed-pane-claude"),
+                now - 50_000,
+            )
+            .expect("seed claude session");
+        store
+            .create_pane(
+                "crashed-pane-claude",
+                "crashed-sess-claude",
+                None,
+                None,
+                None,
+                "/bin/sh",
+                &cwd,
+                now - 50_000,
+            )
+            .expect("seed claude pane");
+        store
+            .insert_command_start(
+                "crashed-pane-claude",
+                "crashed-sess-claude",
+                &cwd,
+                "claude --resume aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                now - 20_000,
+                Some(1),
+            )
+            .expect("seed unfinished claude command");
+    }
+
+    // Boot a fresh daemon against the crashed DB.
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let socket_path = PathBuf::from(format!("/tmp/tm-crash-{short_id}.sock"));
+    let endpoint = socket_path.to_string_lossy().into_owned();
+    let _socket_guard = SocketFileGuard(socket_path);
+
+    let server = DaemonServer::bind(&endpoint, &db_path, &config_path)
+        .await
+        .expect("bind crash recovery daemon");
+    let shutdown = server.shutdown_handle();
+    let server_task = tokio::spawn(async move {
+        server.run().await.expect("daemon run");
+    });
+
+    let mut client = TestClient::connect(&endpoint).await;
+
+    // 1. CheckCrashedSessions must report both crashed sessions.
+    let crashed = match client.request(ClientRequest::CheckCrashedSessions).await {
+        DaemonResponse::CrashedSessions { sessions } => sessions,
+        other => panic!("expected CrashedSessions, got {other:?}"),
+    };
+    assert_eq!(crashed.len(), 2);
+
+    // 2. ListHistory must NOT falsely display dead crashed sessions as "Open"!
+    let open_history = match client
+        .request(ClientRequest::ListHistory {
+            filter: HistoryFilter {
+                status: HistoryStatusFilter::Open,
+                ..Default::default()
+            },
+        })
+        .await
+    {
+        DaemonResponse::HistoryList { sessions } => sessions,
+        other => panic!("expected HistoryList, got {other:?}"),
+    };
+    assert!(
+        open_history.is_empty(),
+        "crashed non-live sessions must not show up under Open filter: {open_history:?}"
+    );
+
+    let all_history = match client
+        .request(ClientRequest::ListHistory {
+            filter: HistoryFilter::default(),
+        })
+        .await
+    {
+        DaemonResponse::HistoryList { sessions } => sessions,
+        other => panic!("expected HistoryList, got {other:?}"),
+    };
+    assert_eq!(all_history.len(), 2);
+    assert!(
+        all_history
+            .iter()
+            .all(|s| s.session.state == SessionState::Closed && s.active_pane_count == 0),
+        "crashed non-live sessions must be reconciled to Closed in History"
+    );
+
+    // 3. RestoreCrashedSessions for the `agy` tab must recover its exact `--resume <id>` command!
+    let restored = match client
+        .request(ClientRequest::RestoreCrashedSessions {
+            session_ids: vec!["crashed-sess-agy".to_string()],
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => sessions,
+        other => panic!("expected SessionsRestored, got {other:?}"),
+    };
+    assert_eq!(restored.len(), 1);
+    let agy_resume = restored[0].panes[0]
+        .smart_resume
+        .as_ref()
+        .expect("expected smart_resume for crashed agy tab");
+    assert_eq!(agy_resume.command, "agy");
+    assert_eq!(agy_resume.kind, ResumeKind::Relaunch);
+    assert_eq!(
+        agy_resume.suggested_command,
+        "agy --resume 11111111-2222-3333-4444-555555555555"
+    );
+
+    // Interrupted command row must now have `ended_at` set and `was_fg_at_close == true`.
+    let insp_agy = match client
+        .request(ClientRequest::InspectSession {
+            session_id: "crashed-sess-agy".to_string(),
+        })
+        .await
+    {
+        DaemonResponse::SessionInspection {
+            inspection: Some(i),
+        } => i,
+        other => panic!("expected SessionInspection, got {other:?}"),
+    };
+    assert_eq!(insp_agy.session.state, SessionState::Active);
+    let orig_cmd = insp_agy
+        .commands
+        .iter()
+        .find(|c| {
+            c.command_text
+                .contains("11111111-2222-3333-4444-555555555555")
+        })
+        .expect("original agy command present");
+    assert!(
+        orig_cmd.ended_at.is_some(),
+        "crashed command should be marked ended on startup recovery"
+    );
+    assert!(orig_cmd.was_fg_at_close);
+
+    // 4. DismissCrashedSessions on the remaining `claude` tab clears the crash banner while
+    //    preserving `last_fg_cmd`/`last_fg_argv` so reopening it later from History still auto-resumes!
+    match client
+        .request(ClientRequest::DismissCrashedSessions {
+            session_ids: vec!["crashed-sess-claude".to_string()],
+        })
+        .await
+    {
+        DaemonResponse::Ack => {}
+        other => panic!("expected Ack for DismissCrashedSessions, got {other:?}"),
+    }
+
+    let remaining_crashed = match client.request(ClientRequest::CheckCrashedSessions).await {
+        DaemonResponse::CrashedSessions { sessions } => sessions,
+        other => panic!("expected CrashedSessions, got {other:?}"),
+    };
+    assert!(remaining_crashed.is_empty());
+
+    let reopened_claude = match client
+        .request(ClientRequest::RestoreSession {
+            session_id: "crashed-sess-claude".to_string(),
+            cwd_override: None,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => sessions,
+        other => panic!("expected SessionsRestored for claude, got {other:?}"),
+    };
+    let claude_resume = reopened_claude[0].panes[0]
+        .smart_resume
+        .as_ref()
+        .expect("expected smart_resume when reopening dismissed crashed claude tab");
+    assert_eq!(claude_resume.command, "claude");
+    assert_eq!(
+        claude_resume.suggested_command,
+        "claude --resume aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    );
+
+    drop(client);
+    shutdown.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), server_task)
+        .await
+        .expect("daemon shutdown")
+        .expect("daemon task ok");
+}

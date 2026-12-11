@@ -385,6 +385,10 @@ export type ClientRequest =
       rows?: number;
     }
   | {
+      type: "dismiss_crashed_sessions";
+      session_ids?: string[];
+    }
+  | {
       type: "get_config";
     }
   | {
@@ -1049,6 +1053,16 @@ export async function restoreCrashedSessions(params: {
   return resp.sessions;
 }
 
+export async function dismissCrashedSessions(sessionIds: string[] = []): Promise<void> {
+  await expectResponse(
+    {
+      type: "dismiss_crashed_sessions",
+      session_ids: sessionIds,
+    },
+    "ack",
+  );
+}
+
 export async function getConfig(): Promise<Config> {
   const resp = await expectResponse({ type: "get_config" }, "config");
   return resp.config;
@@ -1186,6 +1200,7 @@ export const ipc = {
   restorePane,
   restoreBatch,
   restoreCrashedSessions,
+  dismissCrashedSessions,
   getConfig,
   updateConfig,
   attachPane,

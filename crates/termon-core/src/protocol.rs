@@ -231,6 +231,10 @@ pub enum ClientRequest {
         #[serde(default = "default_rows")]
         rows: u16,
     },
+    DismissCrashedSessions {
+        #[serde(default)]
+        session_ids: Vec<String>,
+    },
     GetConfig,
     UpdateConfig {
         config: Config,
