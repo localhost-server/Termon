@@ -217,10 +217,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" all-artifacts/* --clobber
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" all-artifacts/* -R "${GITHUB_REPOSITORY}" --clobber
           else
             gh release create "${TAG}" all-artifacts/* \
+              -R "${GITHUB_REPOSITORY}" \
               --title "Termon ${TAG}" \
               --generate-notes
           fi
