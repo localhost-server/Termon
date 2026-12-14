@@ -416,6 +416,11 @@ pub enum DaemonEvent {
         pane_id: String,
         active: bool,
     },
+    PaneForegroundChanged {
+        session_id: String,
+        pane_id: String,
+        active_fg_cmd: Option<String>,
+    },
     PaneExited {
         session_id: String,
         pane_id: String,

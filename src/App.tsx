@@ -1383,6 +1383,26 @@ export function App() {
             );
             break;
 
+          case "pane_foreground_changed":
+            applySessionsUpdate((prev) =>
+              prev.map((sess) => {
+                if (sess.sessionId !== ev.session_id) return sess;
+                const pane = sess.panes[ev.pane_id];
+                if (!pane) return sess;
+                return {
+                  ...sess,
+                  panes: {
+                    ...sess.panes,
+                    [ev.pane_id]: {
+                      ...pane,
+                      activeFgCmd: ev.active_fg_cmd,
+                    },
+                  },
+                };
+              }),
+            );
+            break;
+
           case "pane_exited":
             prunePaneFromSession(ev.session_id, ev.pane_id);
             void refreshClosedStack();

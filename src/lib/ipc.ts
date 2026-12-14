@@ -563,6 +563,12 @@ export type DaemonEvent =
       active: boolean;
     }
   | {
+      type: "pane_foreground_changed";
+      session_id: string;
+      pane_id: string;
+      active_fg_cmd: string | null;
+    }
+  | {
       type: "pane_exited";
       session_id: string;
       pane_id: string;

@@ -2194,4 +2194,42 @@ describe("App integration", () => {
       expect(mockTerminalState.pastes).toContain("'/home/kali/My Screenshots/error.png' ");
     });
   });
+
+  it("shows and clears the green tab indicator on pane_foreground_changed events", async () => {
+    const sess = makeLiveSession("sess-fg", "pane-fg", "/home/kali/torcircuits");
+    ipcMocks.createSession.mockResolvedValueOnce(sess);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(document.querySelector('[data-session-id="sess-fg"]')).toBeTruthy();
+    });
+
+    const getDot = () =>
+      document.querySelector('[data-session-id="sess-fg"] .tabbar__active-dot');
+    expect(getDot()).toBeNull();
+
+    act(() => {
+      for (const listener of ipcMocks.listeners.daemonEvent) {
+        listener({
+          type: "pane_foreground_changed",
+          session_id: "sess-fg",
+          pane_id: "pane-fg",
+          active_fg_cmd: "agy",
+        });
+      }
+    });
+    expect(getDot()).toBeTruthy();
+
+    act(() => {
+      for (const listener of ipcMocks.listeners.daemonEvent) {
+        listener({
+          type: "pane_foreground_changed",
+          session_id: "sess-fg",
+          pane_id: "pane-fg",
+          active_fg_cmd: null,
+        });
+      }
+    });
+    expect(getDot()).toBeNull();
+  });
 });

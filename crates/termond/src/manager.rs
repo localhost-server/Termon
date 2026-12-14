@@ -36,6 +36,7 @@ use uuid::Uuid;
 const DB_QUEUE_CAPACITY: usize = 1024;
 const BROADCAST_CAPACITY: usize = 4096;
 const CHECKPOINT_INTERVAL_SECS: u64 = 30;
+const FG_POLL_INTERVAL_SECS: u64 = 2;
 const OUTPUT_PREVIEW_MAX_BYTES: usize = 4096;
 const DEFAULT_RESTORE_COLS: u16 = 80;
 const DEFAULT_RESTORE_ROWS: u16 = 24;
@@ -603,6 +604,7 @@ struct ManagerState {
     panes: HashMap<String, LivePane>,
     grace_pool: HashMap<String, GraceEntry>,
     checkpoint_task: Option<JoinHandle<()>>,
+    fg_poll_task: Option<JoinHandle<()>>,
 }
 
 /// Core session, PTY, persistence, and Undo Grace Pool coordinator for `termond`.
@@ -675,6 +677,7 @@ impl SessionManager {
                 panes: HashMap::new(),
                 grace_pool: HashMap::new(),
                 checkpoint_task: None,
+                fg_poll_task: None,
             }),
             grace_drained: Arc::new(Notify::new()),
             next_incognito_cmd_id: AtomicI64::new(-1),
@@ -693,7 +696,24 @@ impl SessionManager {
                 mgr.checkpoint_all_active_panes().await;
             }
         });
-        manager.state.lock().await.checkpoint_task = Some(checkpoint_task);
+        let weak_mgr_fg = Arc::downgrade(&manager);
+        let fg_poll_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(FG_POLL_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await; // skip immediate tick at startup
+            loop {
+                interval.tick().await;
+                let Some(mgr) = weak_mgr_fg.upgrade() else {
+                    break;
+                };
+                mgr.poll_active_pane_foregrounds().await;
+            }
+        });
+        {
+            let mut st = manager.state.lock().await;
+            st.checkpoint_task = Some(checkpoint_task);
+            st.fg_poll_task = Some(fg_poll_task);
+        }
 
         Ok(manager)
     }
@@ -893,6 +913,9 @@ impl SessionManager {
         let (ptys_to_teardown, persisted_session_ids, snapshots, grace_finalizations) = {
             let mut st = self.state.lock().await;
             if let Some(task) = st.checkpoint_task.take() {
+                task.abort();
+            }
+            if let Some(task) = st.fg_poll_task.take() {
                 task.abort();
             }
 
@@ -3926,6 +3949,96 @@ impl SessionManager {
         }
     }
 
+    async fn poll_active_pane_foregrounds(&self) {
+        struct FgProbeInput {
+            pane_id: String,
+            session_id: String,
+            shell_pid: u32,
+            tty_fg_pgrp: Option<i32>,
+            active_fg_cmd: Option<String>,
+            has_tracked_command: bool,
+        }
+
+        let probes: Vec<FgProbeInput> = {
+            let st = self.state.lock().await;
+            st.panes
+                .values()
+                .filter(|p| !p.in_undo_grace)
+                .filter_map(|p| {
+                    let shell_pid = p.pty.shell_pid()?;
+                    Some(FgProbeInput {
+                        pane_id: p.pane_id.clone(),
+                        session_id: p.session_id.clone(),
+                        shell_pid,
+                        tty_fg_pgrp: p.pty.tty_fg_pgrp(),
+                        active_fg_cmd: p.active_fg_cmd.clone(),
+                        has_tracked_command: p.current_command_id.is_some(),
+                    })
+                })
+                .collect()
+        };
+
+        for probe in probes {
+            let pid = probe.shell_pid;
+            let tty_pgrp = probe.tty_fg_pgrp;
+            let snap = tokio::task::spawn_blocking(move || inspect_shell_process(pid, tty_pgrp))
+                .await
+                .unwrap_or_default();
+
+            if let Some(os_fg_cmd) = snap.fg_cmd {
+                if probe.active_fg_cmd.is_none() {
+                    let updated = {
+                        let mut st = self.state.lock().await;
+                        if let Some(pane) = st.panes.get_mut(&probe.pane_id) {
+                            if !pane.in_undo_grace && pane.active_fg_cmd.is_none() {
+                                pane.active_fg_cmd = Some(os_fg_cmd.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        self.emit_event(DaemonEvent::PaneForegroundChanged {
+                            session_id: probe.session_id,
+                            pane_id: probe.pane_id,
+                            active_fg_cmd: Some(os_fg_cmd),
+                        });
+                    }
+                }
+            } else if !snap.has_active_jobs
+                && probe.active_fg_cmd.is_some()
+                && !probe.has_tracked_command
+            {
+                let cleared = {
+                    let mut st = self.state.lock().await;
+                    if let Some(pane) = st.panes.get_mut(&probe.pane_id) {
+                        if !pane.in_undo_grace
+                            && pane.current_command_id.is_none()
+                            && pane.active_fg_cmd.is_some()
+                        {
+                            pane.active_fg_cmd = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
+                    self.emit_event(DaemonEvent::PaneForegroundChanged {
+                        session_id: probe.session_id,
+                        pane_id: probe.pane_id,
+                        active_fg_cmd: None,
+                    });
+                }
+            }
+        }
+    }
+
     async fn checkpoint_all_active_panes(&self) {
         struct PaneCheckpointInput {
             pane_id: String,
@@ -4160,6 +4273,19 @@ impl SessionManager {
                     active,
                 });
             }
+            PaneSemanticEvent::ForegroundActivityChanged(active_fg_cmd) => {
+                {
+                    let mut st = self.state.lock().await;
+                    if let Some(pane) = st.panes.get_mut(pane_id) {
+                        pane.active_fg_cmd = active_fg_cmd.clone();
+                    }
+                }
+                self.emit_event(DaemonEvent::PaneForegroundChanged {
+                    session_id: session_id.to_string(),
+                    pane_id: pane_id.to_string(),
+                    active_fg_cmd,
+                });
+            }
             PaneSemanticEvent::CommandStarted {
                 command_text,
                 cwd,
@@ -4220,6 +4346,7 @@ impl SessionManager {
                     if let Some(pane) = st.panes.get_mut(pane_id) {
                         pane.current_command_id = Some(command_id);
                         pane.current_command_text = Some(command_text.clone());
+                        pane.active_fg_cmd = Some(command_text.clone());
                     }
                 }
 
@@ -4264,6 +4391,7 @@ impl SessionManager {
                     let mut st = self.state.lock().await;
                     st.panes.get_mut(pane_id).and_then(|pane| {
                         pane.current_command_text = None;
+                        pane.active_fg_cmd = None;
                         pane.current_command_id.take()
                     })
                 };

@@ -51,6 +51,7 @@ pub enum PaneSemanticEvent {
     CwdChanged(String),
     TitleChanged(String),
     AltScreenChanged(bool),
+    ForegroundActivityChanged(Option<String>),
     CommandStarted {
         command_text: String,
         cwd: String,
@@ -882,6 +883,11 @@ impl PtyStreamTracker {
                     self.current_command_ignored = true;
                     self.phase = PromptPhase::CommandOutput;
                     self.output_buf = None;
+                    if !raw_cmd.trim().is_empty() {
+                        events.push(PaneSemanticEvent::ForegroundActivityChanged(Some(
+                            "running".to_string(),
+                        )));
+                    }
                 } else {
                     self.current_command_ignored = false;
                     self.phase = PromptPhase::CommandOutput;
@@ -901,6 +907,8 @@ impl PtyStreamTracker {
                             captured: Some(buf.finish()),
                         });
                     }
+                } else {
+                    events.push(PaneSemanticEvent::ForegroundActivityChanged(None));
                 }
                 self.current_command_ignored = false;
                 self.output_buf = None;
@@ -1378,6 +1386,32 @@ mod tests {
             "scrollback total bytes {} exceeded budget {}",
             tracker.scrollback_total_bytes(),
             SCROLLBACK_MAX_TOTAL_BYTES
+        );
+    }
+
+    #[test]
+    fn ignored_leading_space_command_emits_foreground_activity_without_logging_secret() {
+        let mut tracker = PtyStreamTracker::new("/tmp".into(), "fish".into(), 65_536);
+        let start_events = tracker.feed_output(
+            b"\x1b]133;A\x07> \x1b]133;B\x07\x1b]633;E;%20agy%20-r%20secret-id\x07\x1b]133;C\x07",
+        );
+        assert!(
+            !start_events
+                .iter()
+                .any(|e| matches!(e, PaneSemanticEvent::CommandStarted { .. })),
+            "leading-space command must not be logged via CommandStarted"
+        );
+        assert!(
+            start_events.contains(&PaneSemanticEvent::ForegroundActivityChanged(Some(
+                "running".to_string()
+            ))),
+            "leading-space command must still emit ForegroundActivityChanged(Some) for active indicator: {start_events:?}"
+        );
+
+        let end_events = tracker.feed_output(b"\x1b]133;D;0\x07");
+        assert!(
+            end_events.contains(&PaneSemanticEvent::ForegroundActivityChanged(None)),
+            "finishing a leading-space command must clear ForegroundActivityChanged: {end_events:?}"
         );
     }
 }
