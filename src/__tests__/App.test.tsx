@@ -2232,4 +2232,41 @@ describe("App integration", () => {
     });
     expect(getDot()).toBeNull();
   });
+
+  it("scopes Command Log sidebar open state per tab instead of showing it across other tabs", async () => {
+    const user = userEvent.setup();
+    const sess1 = makeLiveSession("sess-tab1", "pane-tab1", "/home/kali/torcircuits");
+    const sess2 = makeLiveSession("sess-tab2", "pane-tab2", "/home/kali/TerManager");
+    ipcMocks.createSession.mockResolvedValueOnce(sess1).mockResolvedValueOnce(sess2);
+
+    render(<App />);
+    await waitFor(() => {
+      expect(document.querySelector('[data-session-id="sess-tab1"]')).toBeTruthy();
+    });
+
+    // Open a second tab (becomes active)
+    await user.click(screen.getByRole("button", { name: /New tab/i }));
+    await waitFor(() => {
+      expect(document.querySelector('[data-session-id="sess-tab2"]')).toBeTruthy();
+    });
+
+    // Switch to tab 1 and open Command Log
+    await user.click(document.querySelector('[data-session-id="sess-tab1"]') as HTMLElement);
+    fireEvent.keyDown(window, { key: "L", ctrlKey: true, shiftKey: true });
+    await waitFor(() => {
+      expect(screen.getByRole("complementary", { name: /Command Log/i })).toBeTruthy();
+    });
+
+    // Switch to tab 2 -> Command Log must NOT be shown on tab 2!
+    await user.click(document.querySelector('[data-session-id="sess-tab2"]') as HTMLElement);
+    await waitFor(() => {
+      expect(screen.queryByRole("complementary", { name: /Command Log/i })).toBeNull();
+    });
+
+    // Switch back to tab 1 -> Command Log is still open on tab 1
+    await user.click(document.querySelector('[data-session-id="sess-tab1"]') as HTMLElement);
+    await waitFor(() => {
+      expect(screen.getByRole("complementary", { name: /Command Log/i })).toBeTruthy();
+    });
+  });
 });

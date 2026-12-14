@@ -10,7 +10,6 @@ import {
 } from "react";
 import {
   CommandLogSidebar,
-  loadCommandLogOpen,
   type CommandLogItem,
 } from "./components/CommandLogSidebar";
 import { ConfirmCloseModal } from "./components/ConfirmCloseModal";
@@ -453,7 +452,9 @@ export function App() {
     null,
   );
 
-  const [commandLogOpen, setCommandLogOpen] = useState<boolean>(() => loadCommandLogOpen(false));
+  const [commandLogOpenBySession, setCommandLogOpenBySession] = useState<
+    Record<string, boolean>
+  >({});
   const [settingsTabOpen, setSettingsTabOpen] = useState<boolean>(false);
   const [settingsTabActive, setSettingsTabActive] = useState<boolean>(false);
   const [tabOrder, setTabOrder] = useState<string[]>([]);
@@ -582,6 +583,24 @@ export function App() {
           }
         }
       }
+      const nextSessionIds = new Set(next.map((s) => s.sessionId));
+      setCommandLogOpenBySession((prevMap) => {
+        let changed = false;
+        for (const sid of Object.keys(prevMap)) {
+          if (!nextSessionIds.has(sid)) {
+            changed = true;
+            break;
+          }
+        }
+        if (!changed) return prevMap;
+        const cleaned: Record<string, boolean> = {};
+        for (const [sid, isOpen] of Object.entries(prevMap)) {
+          if (nextSessionIds.has(sid) && isOpen) {
+            cleaned[sid] = true;
+          }
+        }
+        return cleaned;
+      });
       const nextOrder = reconcileTabOrder(
         tabOrderRef.current,
         next.map((s) => s.sessionId),
@@ -2453,7 +2472,14 @@ export function App() {
             !settingsTabActiveRef.current &&
             sessionsRef.current.length > 0
           ) {
-            setCommandLogOpen((open) => !open);
+            const targetSid =
+              activeSessionIdRef.current ?? sessionsRef.current[0]?.sessionId ?? null;
+            if (targetSid) {
+              setCommandLogOpenBySession((prev) => ({
+                ...prev,
+                [targetSid]: !prev[targetSid],
+              }));
+            }
           }
           break;
         case "NextTab":
@@ -2854,6 +2880,30 @@ export function App() {
     }
   }, []);
 
+  const activeCommandLogOpen = Boolean(
+    activeSession && commandLogOpenBySession[activeSession.sessionId],
+  );
+
+  const toggleActiveCommandLog = useCallback(() => {
+    const targetSid = activeSessionIdRef.current ?? sessionsRef.current[0]?.sessionId ?? null;
+    if (!targetSid) return;
+    setCommandLogOpenBySession((prev) => ({
+      ...prev,
+      [targetSid]: !prev[targetSid],
+    }));
+  }, []);
+
+  const closeActiveCommandLog = useCallback(() => {
+    const targetSid = activeSessionIdRef.current ?? sessionsRef.current[0]?.sessionId ?? null;
+    if (!targetSid) return;
+    setCommandLogOpenBySession((prev) => {
+      if (!prev[targetSid]) return prev;
+      const next = { ...prev };
+      delete next[targetSid];
+      return next;
+    });
+  }, []);
+
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
@@ -2868,7 +2918,7 @@ export function App() {
         historyTabActive={historyTabActive}
         settingsTabOpen={settingsTabOpen}
         settingsTabActive={settingsTabActive}
-        commandLogOpen={commandLogOpen}
+        commandLogOpen={activeCommandLogOpen}
         closedStack={incognito ? [] : closedStack}
         onSelectTab={selectSessionTab}
         onCloseTab={(sessionId) => {
@@ -2887,7 +2937,7 @@ export function App() {
         onOpenHistory={handleOpenHistory}
         onSelectSettingsTab={handleOpenSettings}
         onCloseSettingsTab={handleCloseSettingsTab}
-        onToggleCommandLog={() => setCommandLogOpen((open) => !open)}
+        onToggleCommandLog={toggleActiveCommandLog}
         onToggleSettings={handleOpenSettings}
         onRestoreClosedEntry={
           incognito
@@ -3111,13 +3161,13 @@ export function App() {
 
         {!historyTabActive && !settingsTabActive && sessions.length > 0 && (
           <CommandLogSidebar
-            open={commandLogOpen}
+            open={activeCommandLogOpen}
             commands={focusedPane?.commands ?? []}
             focusedPaneId={focusedPane?.paneId ?? null}
             focusedPaneLabel={focusedPaneLabel}
             paneCount={activeSession ? countPanes(activeSession.layout) : 1}
             previousSessionCount={focusedPane?.previousSessionCount ?? 0}
-            onClose={() => setCommandLogOpen(false)}
+            onClose={closeActiveCommandLog}
             onJumpToLine={(line) => {
               if (focusedPane) {
                 paneHandlesRef.current.get(focusedPane.paneId)?.scrollToLine(line);
@@ -3137,7 +3187,7 @@ export function App() {
             contextMenuPane &&
             contextMenuSession.zoomedPaneId === contextMenuPane.paneId,
         )}
-        commandLogOpen={commandLogOpen}
+        commandLogOpen={activeCommandLogOpen}
         incognito={incognito}
         keymapPreset={config.keymap_preset}
         onClose={() => setContextMenu((prev) => ({ ...prev, open: false }))}
@@ -3189,7 +3239,7 @@ export function App() {
             void navigator.clipboard.writeText(contextMenuPane.cwd).catch(() => {});
           }
         }}
-        onToggleCommandLog={() => setCommandLogOpen((open) => !open)}
+        onToggleCommandLog={toggleActiveCommandLog}
         onOpenHistory={handleOpenHistory}
         onInspectPaneHistory={() => {
           if (contextMenuSession) {
