@@ -2482,6 +2482,7 @@ impl SessionManager {
                 let mut st = self.state.lock().await;
                 if let Some(pane) = st.panes.get_mut(&active.pane_id) {
                     pane.in_undo_grace = true;
+                    pane.active_fg_cmd = active.fg_cmd.clone();
                     let weak_mgr = Arc::downgrade(self);
                     let timer_pid = active.pane_id.clone();
                     let timer_task = tokio::spawn(async move {
@@ -3164,11 +3165,15 @@ impl SessionManager {
             if grace_pane_ids.contains(pid) {
                 // Reattach live grace pane and include its in-memory scrollback inline so the
                 // frontend mounts with full output immediately (no racy post-mount attachPane).
-                let (pane_info, live_scrollback) = {
+                let (pane_info, live_scrollback, preserved_fg_cmd, preserved_fg_argv) = {
                     let mut st = self.state.lock().await;
-                    if let Some(entry) = st.grace_pool.remove(pid) {
+                    let grace_entry = st.grace_pool.remove(pid);
+                    let (fg_cmd, fg_argv) = if let Some(entry) = grace_entry {
                         entry.timer_task.abort();
-                    }
+                        (entry.fg_cmd, entry.fg_argv)
+                    } else {
+                        (None, None)
+                    };
                     if st.grace_pool.is_empty() {
                         self.grace_drained.notify_one();
                     }
@@ -3176,9 +3181,12 @@ impl SessionManager {
                         continue;
                     };
                     pane.in_undo_grace = false;
+                    if pane.active_fg_cmd.is_none() {
+                        pane.active_fg_cmd = fg_cmd.clone();
+                    }
                     let lines = pane.tracker.scrollback_lines();
                     let scrollback = (!lines.is_empty()).then(|| lines.join("\n"));
-                    (pane.to_info(), scrollback)
+                    (pane.to_info(), scrollback, fg_cmd, fg_argv)
                 };
                 let _ = self
                     .db
@@ -3186,8 +3194,8 @@ impl SessionManager {
                         pane_id: pid.clone(),
                         state: PaneState::Active,
                         closed_at: None,
-                        last_fg_cmd: None,
-                        last_fg_argv: None,
+                        last_fg_cmd: preserved_fg_cmd,
+                        last_fg_argv: preserved_fg_argv,
                         reply,
                     })
                     .await;

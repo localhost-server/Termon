@@ -145,6 +145,9 @@ fn terminate_unix_session_pgrps(
 
     for &pg in &targets {
         signal_pgrp(pg, Signal::SIGHUP)?;
+        // POSIX: wake stopped (T) jobs so they can receive SIGHUP/SIGTERM instead of staying
+        // frozen as orphans holding TTY/conversation locks.
+        let _ = signal_pgrp(pg, Signal::SIGCONT);
     }
 
     for _ in 0..10 {
@@ -156,9 +159,28 @@ fn terminate_unix_session_pgrps(
     }
 
     let remaining = get_pgrps(shell_pid);
+    let mut sent_term = false;
     for &pg in &targets {
         if remaining.contains(&pg) {
             signal_pgrp(pg, Signal::SIGTERM)?;
+            let _ = signal_pgrp(pg, Signal::SIGCONT);
+            sent_term = true;
+        }
+    }
+
+    if sent_term {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(15));
+            let still_alive = get_pgrps(shell_pid);
+            if !targets.iter().any(|pg| still_alive.contains(pg)) {
+                return Ok(());
+            }
+        }
+        let still_alive = get_pgrps(shell_pid);
+        for &pg in &targets {
+            if still_alive.contains(&pg) {
+                let _ = signal_pgrp(pg, Signal::SIGKILL);
+            }
         }
     }
 
