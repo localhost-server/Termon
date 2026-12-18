@@ -75,12 +75,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
-          if (-not $makensis) {
-            $makensis = @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe") |
+          function Find-Makensis {
+            $cmd = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+            if ($cmd) { return $cmd }
+            return @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe") |
               Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          if (-not $makensis) { throw "makensis.exe not found" }
+          $makensis = Find-Makensis
+          if (-not $makensis) {
+            choco install -y nsis --no-progress
+            $makensis = Find-Makensis
+          }
+          if (-not $makensis) { throw "makensis.exe not found even after installing NSIS" }
           $stage = Join-Path $env:RUNNER_TEMP "termon-nsis-ci"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/debug/termon.exe "$stage/"

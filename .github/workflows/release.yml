@@ -179,16 +179,21 @@ jobs:
           Copy-Item README.md "$stage/"
           Compress-Archive -Path "$stage" -DestinationPath "release-artifacts/$stage.zip" -Force
 
-          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
-          if (-not $makensis) {
-            $candidates = @(
+          function Find-Makensis {
+            $cmd = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+            if ($cmd) { return $cmd }
+            return @(
               "C:\Program Files (x86)\NSIS\makensis.exe",
               "C:\Program Files\NSIS\makensis.exe"
-            )
-            $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          $makensis = Find-Makensis
+          if (-not $makensis) {
+            choco install -y nsis --no-progress
+            $makensis = Find-Makensis
           }
           if (-not $makensis) {
-            throw "makensis.exe not found on Windows runner"
+            throw "makensis.exe not found on Windows runner even after installing NSIS"
           }
           $stageAbs = (Resolve-Path $stage).Path
           $iconAbs = (Resolve-Path "src-tauri/icons/icon.ico").Path
