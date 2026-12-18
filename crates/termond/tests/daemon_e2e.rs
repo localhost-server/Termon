@@ -1705,3 +1705,127 @@ async fn reopening_session_from_history_clears_closed_stack_and_prevents_duplica
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn undo_grace_timer_expiration_marks_pane_and_session_closed_and_kills_child() {
+    let daemon = TestDaemon::start("e2e-grace-timer-expire").await;
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    // Set a short 1-second Undo Grace period so the timer expires naturally in this test.
+    let mut cfg = match client.request(ClientRequest::GetConfig).await {
+        DaemonResponse::Config { config } => config,
+        other => panic!("expected Config, got {other:?}"),
+    };
+    cfg.undo_grace_secs = 1;
+    match client
+        .request(ClientRequest::UpdateConfig { config: cfg })
+        .await
+    {
+        DaemonResponse::Config { .. } => {}
+        other => panic!("expected Config, got {other:?}"),
+    }
+
+    let (session_id, pane_id) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane_id).await;
+
+    let pid_file = daemon._dir.path().join("grace_expire_child.pid");
+    let mut pids = PidGuard::new();
+    client
+        .send_pty(
+            &pane_id,
+            format!(
+                "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; echo GRACE_EXP_READY\n",
+                pid_file.display()
+            )
+            .as_bytes(),
+        )
+        .await;
+    client
+        .wait_for_pty_contains(&pane_id, "GRACE_EXP_READY", Duration::from_secs(10))
+        .await;
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("read child pid")
+        .trim()
+        .parse()
+        .expect("parse child pid");
+    pids.track(child_pid);
+    assert!(is_pid_alive(child_pid));
+
+    // Close the session -> enters 1s Undo Grace.
+    match client
+        .request(ClientRequest::CloseSession {
+            session_id: session_id.clone(),
+            force: false,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(_),
+            ..
+        } => {}
+        other => panic!("expected CloseInitiated with undo_grace, got {other:?}"),
+    }
+
+    // Wait for `UndoGraceExpired` emitted strictly after PTY teardown and SQLite `Closed` commit!
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for natural UndoGraceExpired event"
+        );
+        match tokio::time::timeout(rem, client.events_rx.recv()).await {
+            Ok(Some(DaemonEvent::UndoGraceExpired {
+                session_id: ev_sid,
+                pane_id: ev_pid,
+                killed,
+            })) if ev_sid == session_id && ev_pid == pane_id => {
+                assert!(killed, "expired grace timer should report killed=true");
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("daemon event stream closed unexpectedly"),
+            Err(_) => panic!("timed out waiting for natural UndoGraceExpired event"),
+        }
+    }
+
+    assert!(
+        !is_pid_alive(child_pid),
+        "child PID {child_pid} must be terminated when natural grace timer expires"
+    );
+
+    // Verify SQLite directly (not just in-memory reconciliation) has state='closed'.
+    let store = Store::open(&daemon.db_path).expect("open db");
+    let insp = store
+        .inspect_session(&session_id)
+        .expect("inspect db")
+        .expect("session exists");
+    assert_eq!(
+        insp.session.state,
+        SessionState::Closed,
+        "DB session state must be Closed after natural grace timer expiry"
+    );
+    assert_eq!(
+        insp.panes[0].state,
+        PaneState::Closed,
+        "DB pane state must be Closed after natural grace timer expiry"
+    );
+
+    drop(client);
+    daemon.stop().await;
+}

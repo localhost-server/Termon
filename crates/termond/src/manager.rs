@@ -1747,7 +1747,7 @@ impl SessionManager {
             let timer_task = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(undo_grace_secs)).await;
                 if let Some(mgr) = weak_mgr.upgrade() {
-                    mgr.finalize_grace_pane(&timer_pane_id, true).await;
+                    mgr.finalize_grace_pane(&timer_pane_id, true, false).await;
                 }
             });
 
@@ -2147,7 +2147,7 @@ impl SessionManager {
             let timer_task = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(undo_grace_secs)).await;
                 if let Some(mgr) = weak_mgr.upgrade() {
-                    mgr.finalize_grace_pane(&timer_pid, true).await;
+                    mgr.finalize_grace_pane(&timer_pid, true, false).await;
                 }
             });
 
@@ -2500,7 +2500,7 @@ impl SessionManager {
                     let timer_task = tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(undo_grace_secs)).await;
                         if let Some(mgr) = weak_mgr.upgrade() {
-                            mgr.finalize_grace_pane(&timer_pid, true).await;
+                            mgr.finalize_grace_pane(&timer_pid, true, false).await;
                         }
                     });
                     st.grace_pool.insert(
@@ -2700,7 +2700,7 @@ impl SessionManager {
     }
 
     async fn kill_grace_pane(&self, pane_id: String) -> DaemonResponse {
-        let existed = self.finalize_grace_pane(&pane_id, true).await;
+        let existed = self.finalize_grace_pane(&pane_id, true, true).await;
         if existed {
             DaemonResponse::Ack
         } else {
@@ -2711,13 +2711,17 @@ impl SessionManager {
         }
     }
 
-    async fn finalize_grace_pane(&self, pane_id: &str, killed: bool) -> bool {
+    async fn finalize_grace_pane(&self, pane_id: &str, killed: bool, abort_timer: bool) -> bool {
         let extracted = {
             let mut st = self.state.lock().await;
             let Some(entry) = st.grace_pool.remove(pane_id) else {
                 return false;
             };
-            if killed {
+            // Only abort the timer task when finalized externally (e.g. KillGracePane /
+            // DeleteHistory). When invoked from inside the timer task itself, calling
+            // `entry.timer_task.abort()` would cancel this running future at the next `.await`
+            // before PTY teardown and SQLite `Closed` updates finish!
+            if abort_timer {
                 entry.timer_task.abort();
             }
             let pane = st.panes.remove(pane_id);
@@ -3733,17 +3737,25 @@ impl SessionManager {
             .await
         {
             Ok(mut sessions) => {
-                let live_active_ids: HashSet<String> = {
+                let (live_active_ids, live_grace_session_ids): (HashSet<String>, HashSet<String>) = {
                     let st = self.state.lock().await;
-                    st.sessions
+                    let active = st
+                        .sessions
                         .iter()
                         .filter(|(_, s)| s.record.state == SessionState::Active)
                         .map(|(id, _)| id.clone())
-                        .collect()
+                        .collect();
+                    let grace = st
+                        .grace_pool
+                        .values()
+                        .map(|entry| entry.session_id.clone())
+                        .collect();
+                    (active, grace)
                 };
 
-                // Reconcile any crashed DB `active` rows not backed by a live daemon session so
-                // History never falsely displays dead sessions as "Open".
+                // Reconcile any crashed DB `active` or orphaned `undo_grace` rows not backed by a
+                // live daemon session/grace entry so History never falsely displays dead sessions
+                // as "Open" or stuck in "Closing".
                 for summary in &mut sessions {
                     if summary.session.state == SessionState::Active
                         && !live_active_ids.contains(&summary.session.id)
@@ -3753,6 +3765,10 @@ impl SessionManager {
                             .closed_pane_count
                             .saturating_add(summary.active_pane_count);
                         summary.active_pane_count = 0;
+                    } else if summary.session.state == SessionState::UndoGrace
+                        && !live_grace_session_ids.contains(&summary.session.id)
+                    {
+                        summary.session.state = SessionState::Closed;
                     }
                 }
 
@@ -3784,25 +3800,45 @@ impl SessionManager {
         {
             Ok(mut inspection) => {
                 if let Some(ref mut insp) = inspection {
-                    let (session_live, live_pane_ids): (bool, HashSet<String>) = {
+                    let (session_live, session_in_grace, live_pane_ids, grace_pane_ids): (
+                        bool,
+                        bool,
+                        HashSet<String>,
+                        HashSet<String>,
+                    ) = {
                         let st = self.state.lock().await;
                         let s_live = st
                             .sessions
                             .get(&insp.session.id)
                             .is_some_and(|s| s.record.state == SessionState::Active);
+                        let s_grace = st
+                            .grace_pool
+                            .values()
+                            .any(|entry| entry.session_id == insp.session.id);
                         let p_ids = st
                             .panes
                             .iter()
                             .filter(|(_, p)| p.session_id == insp.session.id && !p.in_undo_grace)
                             .map(|(id, _)| id.clone())
                             .collect();
-                        (s_live, p_ids)
+                        let g_ids = st
+                            .grace_pool
+                            .iter()
+                            .filter(|(_, entry)| entry.session_id == insp.session.id)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        (s_live, s_grace, p_ids, g_ids)
                     };
-                    if insp.session.state == SessionState::Active && !session_live {
+                    if (insp.session.state == SessionState::Active && !session_live)
+                        || (insp.session.state == SessionState::UndoGrace && !session_in_grace)
+                    {
                         insp.session.state = SessionState::Closed;
                     }
                     for pane in &mut insp.panes {
-                        if pane.state == PaneState::Active && !live_pane_ids.contains(&pane.id) {
+                        if (pane.state == PaneState::Active && !live_pane_ids.contains(&pane.id))
+                            || (pane.state == PaneState::UndoGrace
+                                && !grace_pane_ids.contains(&pane.id))
+                        {
                             pane.state = PaneState::Closed;
                         }
                     }
@@ -3835,7 +3871,7 @@ impl SessionManager {
                     );
                 }
                 if in_grace {
-                    self.finalize_grace_pane(&pane_id, true).await;
+                    self.finalize_grace_pane(&pane_id, true, true).await;
                 }
                 if let Ok(links) = self
                     .db
@@ -3877,7 +3913,7 @@ impl SessionManager {
                     );
                 }
                 for pid in grace_pids {
-                    self.finalize_grace_pane(&pid, true).await;
+                    self.finalize_grace_pane(&pid, true, true).await;
                 }
                 if let Ok(links) = self
                     .db
@@ -3902,7 +3938,7 @@ impl SessionManager {
                     st.grace_pool.keys().cloned().collect()
                 };
                 for pid in grace_pids {
-                    self.finalize_grace_pane(&pid, true).await;
+                    self.finalize_grace_pane(&pid, true, true).await;
                 }
                 if let Ok(links) = self
                     .db
