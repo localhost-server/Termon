@@ -479,11 +479,15 @@ pub fn prepare_shell_launch(
                     );
                 }
                 args.push("-NoLogo".to_string());
+                args.push("-ExecutionPolicy".to_string());
+                args.push("Bypass".to_string());
                 args.push("-NoExit".to_string());
                 args.push("-Command".to_string());
                 args.push(command);
             } else if incognito {
                 args.push("-NoLogo".to_string());
+                args.push("-ExecutionPolicy".to_string());
+                args.push("Bypass".to_string());
                 args.push("-NoExit".to_string());
                 args.push("-Command".to_string());
                 args.push(

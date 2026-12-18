@@ -376,6 +376,9 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     const container = containerRef.current;
     if (!container) return;
 
+    const isWindowsHost =
+      typeof navigator !== "undefined" &&
+      /win/i.test(`${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`);
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: "block",
@@ -385,6 +388,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       scrollback: 10_000,
       allowProposedApi: true,
       allowTransparency: windowOpacityRef.current < 100,
+      ...(isWindowsHost ? { windowsPty: { backend: "conpty" as const, buildNumber: 22621 } } : {}),
       theme: terminalThemeRef.current ?? TERMON_THEME,
       linkHandler: {
         activate: (event, uri) => {
@@ -693,11 +697,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
 
   const handleSmartResumeClick = () => {
     if (!smartResume || smartResume.kind !== "relaunch") return;
-    const commandWithNewline = `${smartResume.suggested_command}\n`;
+    // Use CR (`\r`) so Enter submits cleanly in both Windows ConPTY/PowerShell and Unix PTYs.
+    const commandWithEnter = `${smartResume.suggested_command}\r`;
     if (onRunCommand) {
-      onRunCommand(commandWithNewline);
+      onRunCommand(commandWithEnter);
     } else {
-      onInputRef.current(paneId, commandWithNewline);
+      onInputRef.current(paneId, commandWithEnter);
     }
     setResumeDismissed(true);
     onDismissSmartResume?.();
@@ -716,6 +721,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
 
   const handleMouseDown = () => {
     onFocus?.(paneId);
+    terminalRef.current?.focus();
   };
 
   const handleContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {

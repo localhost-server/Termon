@@ -68,7 +68,13 @@ sudo apt install -y ./termon_0.1.0_amd64.deb
 termon --set-default
 ```
 
-*(For macOS and Windows, build from source below — cross-platform CI verifies Linux, macOS, and Windows on every commit.)*
+### Windows (`setup.exe` Installer or Portable `.zip`)
+
+Download **`Termon-0.1.0-windows-x86_64-setup.exe`** from the [GitHub Releases](https://github.com/localhost-server/Termon/releases) page and run the standard Windows setup wizard (includes Start Menu/Desktop shortcuts, `PATH` setup, Windows Explorer **Open in Termon** right-click menu, and Add/Remove Programs uninstaller). A portable **`termon-0.1.0-windows-x86_64.zip`** is also available on the same release page.
+
+### macOS (Apple Silicon `.dmg`)
+
+Download **`termon-0.1.0-macos-arm64.dmg`** from [GitHub Releases](https://github.com/localhost-server/Termon/releases) and drag `Termon.app` into `/Applications`.
 
 ---
 

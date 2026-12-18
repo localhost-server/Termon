@@ -1406,7 +1406,7 @@ describe("App integration", () => {
       () => {
         expect(ipcMocks.ptyWrite).toHaveBeenCalledWith(
           "pane-agy",
-          "agy --resume 4f0b2b1a-03d2-4d74-9c9f-5cc3d1ac21d2\n",
+          "agy --resume 4f0b2b1a-03d2-4d74-9c9f-5cc3d1ac21d2\r",
         );
       },
       { timeout: 1500 },
@@ -1592,7 +1592,7 @@ describe("App integration", () => {
       expect(document.querySelector('[data-session-id="sess-2"]')).toBeTruthy();
     });
     await waitFor(() => {
-      expect(ipcMocks.ptyWrite).toHaveBeenCalledWith("pane-2", "ls -la\n");
+      expect(ipcMocks.ptyWrite).toHaveBeenCalledWith("pane-2", "ls -la\r");
     });
 
     // Adopting a live session from another window attaches its live scrollback

@@ -132,7 +132,7 @@ describe("TerminalPane", () => {
 
     await user.click(resumeButton);
     expect(onRunCommand).toHaveBeenCalledTimes(1);
-    expect(onRunCommand).toHaveBeenCalledWith("claude --continue\n");
+    expect(onRunCommand).toHaveBeenCalledWith("claude --continue\r");
   });
 
   it("renders Already running status without relaunch auto-execution when kind is already_running", () => {

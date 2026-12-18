@@ -450,15 +450,17 @@ fn shell_hooks_generate_cross_platform_shims_and_incognito_isolation() {
         .permissions()
         .readonly());
 
-    // 4. PowerShell / pwsh (-NoLogo -NoExit -Command + HistorySaveStyle SaveNothing)
+    // 4. PowerShell / pwsh (-NoLogo -ExecutionPolicy Bypass -NoExit -Command + HistorySaveStyle SaveNothing)
     let pwsh_spec =
         prepare_shell_launch("pwsh", &cwd, true, true, &runtime_dir).expect("prepare pwsh launch");
     assert_eq!(pwsh_spec.shell_kind, ShellKind::Pwsh);
     assert_eq!(pwsh_spec.args[0], "-NoLogo");
-    assert_eq!(pwsh_spec.args[1], "-NoExit");
-    assert_eq!(pwsh_spec.args[2], "-Command");
-    assert!(pwsh_spec.args[3].contains("pwsh-init.ps1"));
-    assert!(pwsh_spec.args[3].contains("HistorySaveStyle SaveNothing"));
+    assert_eq!(pwsh_spec.args[1], "-ExecutionPolicy");
+    assert_eq!(pwsh_spec.args[2], "Bypass");
+    assert_eq!(pwsh_spec.args[3], "-NoExit");
+    assert_eq!(pwsh_spec.args[4], "-Command");
+    assert!(pwsh_spec.args[5].contains("pwsh-init.ps1"));
+    assert!(pwsh_spec.args[5].contains("HistorySaveStyle SaveNothing"));
     let pwsh_hook = hooks_root.join("pwsh-init.ps1");
     assert!(pwsh_hook.exists());
     assert!(std::fs::metadata(&pwsh_hook)

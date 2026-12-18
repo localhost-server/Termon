@@ -773,7 +773,8 @@ export function App() {
           unsubscribe = null;
           if (settleTimer !== null) window.clearTimeout(settleTimer);
           if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
-          void ipc.ptyWrite(paneId, `${cmd}\n`).catch(() => {
+          // Use CR (`\r`) so Enter submits cleanly in both Windows ConPTY/PowerShell and Unix PTYs.
+          void ipc.ptyWrite(paneId, `${cmd}\r`).catch(() => {
             // Ignore if pane closed before resume write
           });
         };
@@ -1175,7 +1176,7 @@ export function App() {
             applySessionsUpdate(() => [openSess]);
             updateActiveSessionId(openSess.sessionId);
             if (launchCommand && openSess.focusedPaneId) {
-              void ipc.ptyWrite(openSess.focusedPaneId, `${launchCommand}\n`).catch(() => {
+              void ipc.ptyWrite(openSess.focusedPaneId, `${launchCommand}\r`).catch(() => {
                 // Ignore transient write error
               });
             }
@@ -1774,7 +1775,7 @@ export function App() {
         setSettingsTabActive(false);
         bumpHistoryRefresh();
         if (launchCommand && openSess.focusedPaneId) {
-          void ipc.ptyWrite(openSess.focusedPaneId, `${launchCommand}\n`).catch(() => {
+          void ipc.ptyWrite(openSess.focusedPaneId, `${launchCommand}\r`).catch(() => {
             // Ignore transient write error
           });
         }

@@ -18,7 +18,17 @@ pub(super) fn inspect_shell_process(shell_pid: u32, _tty_fg_pgrp: Option<i32>) -
     };
 
     let descendants = collect_descendant_pids(&sys, shell_pid);
-    let fg_proc = descendants
+    // Filter out Windows ConPTY console host helpers (`conhost.exe`, `OpenConsole.exe`) so idle
+    // PowerShell / cmd tabs are not falsely flagged as running an active user foreground job.
+    let user_descendants: Vec<u32> = descendants
+        .iter()
+        .copied()
+        .filter(|&pid| {
+            sys.process(Pid::from_u32(pid))
+                .is_some_and(|p| !is_windows_console_helper(&p.name().to_string_lossy()))
+        })
+        .collect();
+    let fg_proc = user_descendants
         .iter()
         .rev()
         .find_map(|&pid| sys.process(Pid::from_u32(pid)));
@@ -40,8 +50,8 @@ pub(super) fn inspect_shell_process(shell_pid: u32, _tty_fg_pgrp: Option<i32>) -
     let cwd: Option<PathBuf> = fg_proc
         .and_then(|p| p.cwd().map(PathBuf::from))
         .or_else(|| shell_proc.cwd().map(PathBuf::from));
-    let same_session_pgrps: Vec<i32> = descendants.iter().map(|&pid| pid as i32).collect();
-    let has_active_jobs = !descendants.is_empty();
+    let same_session_pgrps: Vec<i32> = user_descendants.iter().map(|&pid| pid as i32).collect();
+    let has_active_jobs = !user_descendants.is_empty();
 
     ProcessSnapshot {
         cwd,
@@ -51,6 +61,14 @@ pub(super) fn inspect_shell_process(shell_pid: u32, _tty_fg_pgrp: Option<i32>) -
         fg_argv,
         same_session_pgrps,
     }
+}
+
+fn is_windows_console_helper(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "conhost.exe" | "conhost" | "openconsole.exe" | "openconsole"
+    )
 }
 
 pub(super) fn same_session_pgrps(shell_pid: u32) -> Vec<i32> {
