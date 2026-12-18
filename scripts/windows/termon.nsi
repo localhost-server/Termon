@@ -100,7 +100,7 @@ Section "Desktop Shortcut" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\termon.exe" "" "$INSTDIR\termon.exe" 0
 SectionEnd
 
-Section 'Explorer "Open in Termon" Context Menu' SecExplorer
+Section "Explorer Open in Termon Context Menu" SecExplorer
   ; Folder background right-click
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\Termon" "" "Open in Termon"
   WriteRegStr HKCU "Software\Classes\Directory\Background\shell\Termon" "Icon" '"$INSTDIR\termon.exe",0'
@@ -121,8 +121,8 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Core Termon terminal application and background session daemon (termon.exe + termond.exe)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Create Start Menu shortcuts for Termon."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a Termon shortcut on your Desktop."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecExplorer} 'Add "Open in Termon" to Windows Explorer folder right-click menus.'
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Allow launching 'termon' directly from PowerShell, Command Prompt, and Run dialogs."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecExplorer} "Add Open in Termon to Windows Explorer folder right-click menus."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Allow launching termon directly from PowerShell, Command Prompt, and Run dialogs."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
