@@ -2269,4 +2269,45 @@ describe("App integration", () => {
       expect(screen.getByRole("complementary", { name: /Command Log/i })).toBeTruthy();
     });
   });
+
+  it("skips restore_last_session on secondary windows when another Termon window is already open", async () => {
+    ipcMocks.getConfig.mockResolvedValueOnce({
+      ...DEFAULT_CONFIG,
+      startup_mode: "restore_last_session",
+    });
+    ipcMocks.peekClosedStack.mockResolvedValue([
+      {
+        id: 251,
+        kind: "session_batch",
+        target_ids: ["sess-already-open"],
+        closed_at: Date.now() - 10_000,
+        restored_at: null,
+      },
+    ]);
+    ipcMocks.listWindows.mockResolvedValue([
+      {
+        label: "main",
+        title: "Termon",
+        incognito: false,
+        session_count: 1,
+        is_current: false,
+        is_focused: false,
+      },
+      {
+        label: "window-2",
+        title: "Termon",
+        incognito: false,
+        session_count: 0,
+        is_current: true,
+        is_focused: true,
+      },
+    ]);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(ipcMocks.createSession).toHaveBeenCalledTimes(1);
+    });
+    expect(ipcMocks.restoreBatch).not.toHaveBeenCalled();
+  });
 });

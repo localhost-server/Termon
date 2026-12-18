@@ -876,6 +876,55 @@ impl Store {
         Ok(Some(entry))
     }
 
+    /// Mark any unrestored `closed_stack` entries referencing `target_id` as restored (or remove
+    /// `target_id` from multi-target batch entries) so reopening a session/pane directly from
+    /// History never leaves stale undo-close entries that could later duplicate a live tab.
+    pub fn mark_closed_stack_target_restored(
+        &self,
+        kind: ClosedKind,
+        target_id: &str,
+        restored_at: i64,
+    ) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let entries: Vec<ClosedStackEntry> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, kind, target_ids_json, closed_at, restored_at
+                 FROM closed_stack
+                 WHERE kind = ?1 AND restored_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![kind.as_str()], row_to_closed_stack)?;
+            collect_double_results(rows)?
+        };
+
+        let mut updated = 0usize;
+        for entry in entries {
+            if !entry.target_ids.iter().any(|id| id == target_id) {
+                continue;
+            }
+            let remaining: Vec<String> = entry
+                .target_ids
+                .into_iter()
+                .filter(|id| id != target_id)
+                .collect();
+            if remaining.is_empty() {
+                tx.execute(
+                    "UPDATE closed_stack SET restored_at = ?2 WHERE id = ?1",
+                    params![entry.id, restored_at],
+                )?;
+            } else {
+                let remaining_json = serde_json::to_string(&remaining)?;
+                tx.execute(
+                    "UPDATE closed_stack SET target_ids_json = ?2 WHERE id = ?1",
+                    params![entry.id, remaining_json],
+                )?;
+            }
+            updated += 1;
+        }
+
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Peek up to `limit` un-restored entries from `closed_stack` in newest-first order.
     pub fn peek_closed_stack(&self, limit: usize) -> Result<Vec<ClosedStackEntry>> {
         if limit == 0 {

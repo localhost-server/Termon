@@ -190,6 +190,11 @@ enum DbOp {
         restored_at: i64,
         reply: oneshot::Sender<Result<Option<ClosedStackEntry>, DbError>>,
     },
+    MarkClosedStackTargetRestored {
+        kind: ClosedKind,
+        target_id: String,
+        restored_at: i64,
+    },
     PeekClosedStack {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<ClosedStackEntry>, DbError>>,
@@ -490,6 +495,13 @@ fn handle_db_op(store: &Store, op: DbOp) {
             reply,
         } => {
             let _ = reply.send(store.mark_closed_stack_restored(stack_id, restored_at));
+        }
+        DbOp::MarkClosedStackTargetRestored {
+            kind,
+            target_id,
+            restored_at,
+        } => {
+            let _ = store.mark_closed_stack_target_restored(kind, &target_id, restored_at);
         }
         DbOp::PeekClosedStack { limit, reply } => {
             let _ = reply.send(store.peek_closed_stack(limit));
@@ -2567,87 +2579,121 @@ impl SessionManager {
 
     async fn undo_close(self: &Arc<Self>, stack_id: Option<i64>) -> DaemonResponse {
         let now = now_unix_millis();
-        let popped = match stack_id {
-            Some(id) => {
-                self.db
-                    .call(|reply| DbOp::MarkClosedStackRestored {
-                        stack_id: id,
-                        restored_at: now,
-                        reply,
-                    })
-                    .await
-            }
-            None => {
-                self.db
-                    .call(|reply| DbOp::PopClosedStackAt {
-                        restored_at: now,
-                        reply,
-                    })
-                    .await
-            }
-        };
-
-        let entry = match popped {
-            Ok(Some(entry)) => entry,
-            Ok(None) => {
-                return DaemonResponse::UndoRestored {
-                    kind: None,
-                    sessions: Vec::new(),
-                    reattached_pane_ids: Vec::new(),
-                };
-            }
-            Err(err) => return err_resp("db_error", err.to_string()),
-        };
-
-        match entry.kind {
-            ClosedKind::Pane => {
-                let mut sessions = Vec::new();
-                let mut reattached_pane_ids = Vec::new();
-                for pane_id in entry.target_ids {
-                    match self.restore_single_pane(&pane_id).await {
-                        Ok((restored_session, was_live)) => {
-                            if was_live {
-                                reattached_pane_ids.push(pane_id);
-                            }
-                            sessions.push(restored_session);
-                        }
-                        Err(err) => return err_resp("restore_failed", err),
-                    }
-                }
-                DaemonResponse::UndoRestored {
-                    kind: Some(ClosedKind::Pane),
-                    sessions,
-                    reattached_pane_ids,
-                }
-            }
-            ClosedKind::SessionBatch => {
-                let mut sessions = Vec::new();
-                let mut reattached_pane_ids = Vec::new();
-                for sid in entry.target_ids {
-                    match self
-                        .restore_session_internal(
-                            &sid,
-                            None,
-                            DEFAULT_RESTORE_COLS,
-                            DEFAULT_RESTORE_ROWS,
-                        )
+        loop {
+            let popped = match stack_id {
+                Some(id) => {
+                    self.db
+                        .call(|reply| DbOp::MarkClosedStackRestored {
+                            stack_id: id,
+                            restored_at: now,
+                            reply,
+                        })
                         .await
-                    {
-                        Ok(restored) => {
-                            for p in &restored.panes {
-                                if p.reattached_live {
-                                    reattached_pane_ids.push(p.pane.pane_id.clone());
-                                }
-                            }
-                            sessions.push(restored);
-                        }
-                        Err(err) => return err_resp("restore_failed", err),
-                    }
                 }
-                DaemonResponse::UndoRestored {
-                    kind: Some(ClosedKind::SessionBatch),
-                    sessions,
-                    reattached_pane_ids,
+                None => {
+                    self.db
+                        .call(|reply| DbOp::PopClosedStackAt {
+                            restored_at: now,
+                            reply,
+                        })
+                        .await
+                }
+            };
+
+            let entry = match popped {
+                Ok(Some(entry)) => entry,
+                Ok(None) => {
+                    return DaemonResponse::UndoRestored {
+                        kind: None,
+                        sessions: Vec::new(),
+                        reattached_pane_ids: Vec::new(),
+                    };
+                }
+                Err(err) => return err_resp("db_error", err.to_string()),
+            };
+
+            match entry.kind {
+                ClosedKind::Pane => {
+                    let live_active_panes: HashSet<String> = {
+                        let st = self.state.lock().await;
+                        st.panes
+                            .iter()
+                            .filter(|(_, p)| !p.in_undo_grace)
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    };
+                    let targets: Vec<String> = entry
+                        .target_ids
+                        .into_iter()
+                        .filter(|pid| !live_active_panes.contains(pid))
+                        .collect();
+                    if targets.is_empty() && stack_id.is_none() {
+                        continue;
+                    }
+                    let mut sessions = Vec::new();
+                    let mut reattached_pane_ids = Vec::new();
+                    for pane_id in targets {
+                        match self.restore_single_pane(&pane_id).await {
+                            Ok((restored_session, was_live)) => {
+                                if was_live {
+                                    reattached_pane_ids.push(pane_id);
+                                }
+                                sessions.push(restored_session);
+                            }
+                            Err(err) => return err_resp("restore_failed", err),
+                        }
+                    }
+                    return DaemonResponse::UndoRestored {
+                        kind: Some(ClosedKind::Pane),
+                        sessions,
+                        reattached_pane_ids,
+                    };
+                }
+                ClosedKind::SessionBatch => {
+                    let live_active_sessions: HashSet<String> = {
+                        let st = self.state.lock().await;
+                        st.sessions
+                            .iter()
+                            .filter(|(_, s)| s.record.state == SessionState::Active)
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    };
+                    let targets: Vec<String> = entry
+                        .target_ids
+                        .into_iter()
+                        .filter(|sid| !live_active_sessions.contains(sid))
+                        .collect();
+                    if targets.is_empty() && stack_id.is_none() {
+                        continue;
+                    }
+                    let mut sessions = Vec::new();
+                    let mut reattached_pane_ids = Vec::new();
+                    for sid in targets {
+                        match self
+                            .restore_session_internal(
+                                &sid,
+                                None,
+                                DEFAULT_RESTORE_COLS,
+                                DEFAULT_RESTORE_ROWS,
+                            )
+                            .await
+                        {
+                            Ok(restored) => {
+                                for p in &restored.panes {
+                                    if p.reattached_live {
+                                        reattached_pane_ids.push(p.pane.pane_id.clone());
+                                    }
+                                }
+                                sessions.push(restored);
+                            }
+                            Err(err) => return err_resp("restore_failed", err),
+                        }
+                    }
+                    return DaemonResponse::UndoRestored {
+                        kind: Some(ClosedKind::SessionBatch),
+                        sessions,
+                        reattached_pane_ids,
+                    };
                 }
             }
         }
@@ -3281,6 +3327,13 @@ impl SessionManager {
                 meta_json: None,
             })
             .await;
+        self.db
+            .send_fire_and_forget(DbOp::MarkClosedStackTargetRestored {
+                kind: ClosedKind::SessionBatch,
+                target_id: session_record.id.clone(),
+                restored_at: now,
+            })
+            .await;
 
         {
             let mut st = self.state.lock().await;
@@ -3559,8 +3612,20 @@ impl SessionManager {
             session_ids
         };
 
+        let live_active_sessions: HashSet<String> = {
+            let st = self.state.lock().await;
+            st.sessions
+                .iter()
+                .filter(|(_, s)| s.record.state == SessionState::Active)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+
         let mut sessions = Vec::new();
         for sid in targets {
+            if live_active_sessions.contains(&sid) {
+                continue;
+            }
             match self.restore_session_internal(&sid, None, cols, rows).await {
                 Ok(restored) => sessions.push(restored),
                 Err(err) => return err_resp("restore_failed", err),
@@ -3584,8 +3649,20 @@ impl SessionManager {
             session_ids
         };
 
+        let live_active_sessions: HashSet<String> = {
+            let st = self.state.lock().await;
+            st.sessions
+                .iter()
+                .filter(|(_, s)| s.record.state == SessionState::Active)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+
         let mut sessions = Vec::new();
         for sid in targets {
+            if live_active_sessions.contains(&sid) {
+                continue;
+            }
             match self.restore_session_internal(&sid, None, cols, rows).await {
                 Ok(restored) => sessions.push(restored),
                 Err(err) => return err_resp("restore_failed", err),
@@ -3952,7 +4029,42 @@ impl SessionManager {
             .call(|reply| DbOp::PeekClosedStack { limit, reply })
             .await
         {
-            Ok(entries) => DaemonResponse::ClosedStack { entries },
+            Ok(mut entries) => {
+                let (live_active_sessions, live_active_panes): (HashSet<String>, HashSet<String>) = {
+                    let st = self.state.lock().await;
+                    let sessions = st
+                        .sessions
+                        .iter()
+                        .filter(|(_, s)| s.record.state == SessionState::Active)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let panes = st
+                        .panes
+                        .iter()
+                        .filter(|(_, p)| !p.in_undo_grace)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    (sessions, panes)
+                };
+
+                for entry in &mut entries {
+                    match entry.kind {
+                        ClosedKind::SessionBatch => {
+                            entry
+                                .target_ids
+                                .retain(|sid| !live_active_sessions.contains(sid));
+                        }
+                        ClosedKind::Pane => {
+                            entry
+                                .target_ids
+                                .retain(|pid| !live_active_panes.contains(pid));
+                        }
+                    }
+                }
+                entries.retain(|entry| !entry.target_ids.is_empty());
+
+                DaemonResponse::ClosedStack { entries }
+            }
             Err(err) => err_resp("db_error", err.to_string()),
         }
     }

@@ -1603,3 +1603,105 @@ async fn crash_recovery_resumes_agy_and_claude_and_reconciles_history() {
         .expect("daemon shutdown")
         .expect("daemon task ok");
 }
+
+#[tokio::test]
+async fn reopening_session_from_history_clears_closed_stack_and_prevents_duplicate_restore() {
+    let daemon = TestDaemon::start("e2e-no-dup-restore").await;
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    let session_id = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/sh".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => session.session.id,
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    // Close the session -> creates a closed_stack entry.
+    let stack_id = match client
+        .request(ClientRequest::CloseSession {
+            session_id: session_id.clone(),
+            force: true,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            stack_entry: Some(entry),
+            ..
+        } => entry.id,
+        other => panic!("expected CloseInitiated with stack_entry, got {other:?}"),
+    };
+
+    // Reopen directly via RestoreSession (History reopen, NOT UndoClose).
+    match client
+        .request(ClientRequest::RestoreSession {
+            session_id: session_id.clone(),
+            cwd_override: None,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => {
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session.id, session_id);
+        }
+        other => panic!("expected SessionsRestored, got {other:?}"),
+    }
+
+    // PeekClosedStack must NOT still list the now-active session.
+    match client
+        .request(ClientRequest::PeekClosedStack { limit: 20 })
+        .await
+    {
+        DaemonResponse::ClosedStack { entries } => {
+            assert!(
+                entries.is_empty(),
+                "reopened session must not linger in closed_stack: {entries:?}"
+            );
+        }
+        other => panic!("expected ClosedStack, got {other:?}"),
+    }
+
+    // UndoClose (Ctrl+Shift+T) must NOT re-return the already-open session.
+    match client
+        .request(ClientRequest::UndoClose { stack_id: None })
+        .await
+    {
+        DaemonResponse::UndoRestored { sessions, .. } => {
+            assert!(
+                sessions.is_empty(),
+                "UndoClose must not duplicate an already-open session: {sessions:?}"
+            );
+        }
+        other => panic!("expected UndoRestored, got {other:?}"),
+    }
+
+    // RestoreBatch with the old stack_id (or explicit session_id) must NOT duplicate the live session.
+    match client
+        .request(ClientRequest::RestoreBatch {
+            stack_id: Some(stack_id),
+            session_ids: Vec::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => {
+            assert!(
+                sessions.is_empty(),
+                "RestoreBatch must not duplicate an already-open session: {sessions:?}"
+            );
+        }
+        other => panic!("expected SessionsRestored, got {other:?}"),
+    }
+
+    drop(client);
+    daemon.stop().await;
+}

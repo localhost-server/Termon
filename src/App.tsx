@@ -1117,16 +1117,28 @@ export function App() {
         }
       }
 
-      // Optionally restore last closed batch on startup when configured (unless launched explicitly for a folder/script)
+      // Optionally restore last closed batch on startup when configured (only on the first window,
+      // never on a secondary Ctrl+N window while another Termon window is already open).
       if (
         !initialOpened &&
         !resolvedIncognito &&
         !explicitLaunch &&
         loadedConfig.startup_mode === "restore_last_session"
       ) {
-        const latestUnrestored = stackEntries.find(
-          (entry) => entry.restored_at === null && entry.kind === "session_batch",
-        );
+        let hasOtherOpenWindow = false;
+        if (typeof ipc.listWindows === "function") {
+          try {
+            const openWindows = await ipc.listWindows();
+            hasOtherOpenWindow = openWindows.some((w) => w.label !== resolvedLabel);
+          } catch {
+            // Ignore outside Tauri runtime
+          }
+        }
+        const latestUnrestored = hasOtherOpenWindow
+          ? undefined
+          : stackEntries.find(
+              (entry) => entry.restored_at === null && entry.kind === "session_batch",
+            );
         if (latestUnrestored) {
           try {
             const restored = await ipc.restoreBatch({ stack_id: latestUnrestored.id });
@@ -2791,6 +2803,20 @@ export function App() {
           selectSessionTab(sessionId);
         }
         return;
+      }
+
+      if (!cwdOverride && typeof ipc.listWindows === "function") {
+        try {
+          const openWindows = await ipc.listWindows();
+          if (openWindows.some((w) => w.label !== windowLabelRef.current)) {
+            const focusedOther = await ipc.focusOpenSession(sessionId);
+            if (focusedOther) {
+              return;
+            }
+          }
+        } catch {
+          // Ignore outside Tauri runtime
+        }
       }
 
       const restored = await ipc.restoreSession({
