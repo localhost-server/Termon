@@ -234,23 +234,32 @@ async fn windows_conpty_powershell_hooks_interactive_input_and_idle_close() {
         other => panic!("expected SessionCreated, got {other:?}"),
     };
 
-    // PowerShell hook must load via `-ExecutionPolicy Bypass` without ExecutionPolicy errors
-    // and emit the OSC 133;B prompt marker.
+    // ConPTY startup DSR (`\x1b[6n`) must be answered automatically by `termond` so PowerShell
+    // boots cleanly without deadlocking, loads `pwsh-init.ps1` via `-ExecutionPolicy Bypass`,
+    // and presents a live prompt.
     client
-        .wait_for_pty_contains(&pane_id, "\x1b]133;B\x07", Duration::from_secs(20))
+        .wait_for_pty_contains(&pane_id, "> ", Duration::from_secs(25))
         .await;
     let boot_output = client.collect_pty_text(&pane_id).await;
     assert!(
         !boot_output.contains("running scripts is disabled"),
         "pwsh-init.ps1 must not be blocked by PowerShell ExecutionPolicy:\n{boot_output}"
     );
+    assert!(
+        !boot_output.contains("\x1b[6n"),
+        "termond must strip ConPTY startup DSR probe before forwarding output to clients:\n{boot_output:?}"
+    );
 
-    // Send a standard command terminated with CR (`\r`) and verify output.
+    // Send a standard command terminated with CR (`\r`) and verify BOTH stdin/stdout and that
+    // `pwsh-init.ps1` actually initialized (`$global:__TermonHooked == True`).
     client
-        .send_pty(&pane_id, b"Write-Output 'TERMON_WIN_CONPTY_OK'\r")
+        .send_pty(
+            &pane_id,
+            b"Write-Output (\"TERMON_\" + \"WIN_OK_\" + $global:__TermonHooked)\r",
+        )
         .await;
     client
-        .wait_for_pty_contains(&pane_id, "TERMON_WIN_CONPTY_OK", Duration::from_secs(15))
+        .wait_for_pty_contains(&pane_id, "TERMON_WIN_OK_True", Duration::from_secs(15))
         .await;
 
     // Launch an interactive console prompt and verify stdin typing reaches it cleanly.
@@ -270,7 +279,7 @@ async fn windows_conpty_powershell_hooks_interactive_input_and_idle_close() {
 
     // Wait briefly for prompt return, then verify closing an idle PowerShell tab does NOT
     // falsely enter Undo Grace due to `conhost.exe` / `OpenConsole.exe` helper processes.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(750)).await;
     match client
         .request(ClientRequest::CloseSession {
             session_id: session_id.clone(),

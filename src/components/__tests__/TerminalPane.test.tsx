@@ -35,8 +35,9 @@ vi.mock("@xterm/xterm", () => {
     loadAddon = vi.fn();
     onData = vi.fn(() => ({ dispose: vi.fn() }));
     attachCustomKeyEventHandler = vi.fn();
-    write = vi.fn((data: string | Uint8Array) => {
+    write = vi.fn((data: string | Uint8Array, callback?: () => void) => {
       mockTerminalState.writes.push(data);
+      callback?.();
     });
     paste = vi.fn((text: string) => {
       mockTerminalState.pastes.push(text);

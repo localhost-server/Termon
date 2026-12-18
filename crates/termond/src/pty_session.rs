@@ -68,7 +68,7 @@ pub struct PtyHandle {
     pane_id: String,
     shell_pid: Option<u32>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child_killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
 }
 
@@ -112,6 +112,9 @@ impl PtyHandle {
             .master
             .take_writer()
             .map_err(|err| PtyError::Pty(err.to_string()))?;
+        let writer = Arc::new(Mutex::new(Some(writer)));
+        #[cfg(windows)]
+        let mut dsr_writer = Some(Arc::clone(&writer));
 
         let (tx, rx) = mpsc::channel(PTY_CHANNEL_CAPACITY);
         let thread_name = format!("pty-read-{}", pane_id.chars().take(12).collect::<String>());
@@ -119,18 +122,47 @@ impl PtyHandle {
             .name(thread_name)
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                #[cfg(windows)]
+                let mut startup_dsr = ConPtyStartupDsrFilter::new();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx
-                                .blocking_send(PtyReadEvent::Data(buf[..n].to_vec()))
-                                .is_err()
-                            {
+                            #[cfg(windows)]
+                            let chunk = {
+                                let (filtered, reply_cpr) = startup_dsr.process(&buf[..n]);
+                                if reply_cpr {
+                                    if let Some(writer_arc) = dsr_writer.take() {
+                                        if let Ok(mut guard) = writer_arc.lock() {
+                                            if let Some(w) = guard.as_mut() {
+                                                let _ = w.write_all(b"\x1b[1;1R");
+                                                let _ = w.flush();
+                                            }
+                                        }
+                                    }
+                                } else if !startup_dsr.is_pending() {
+                                    dsr_writer = None;
+                                }
+                                if filtered.is_empty() {
+                                    continue;
+                                }
+                                filtered
+                            };
+                            #[cfg(not(windows))]
+                            let chunk = buf[..n].to_vec();
+
+                            if tx.blocking_send(PtyReadEvent::Data(chunk)).is_err() {
                                 break;
                             }
                         }
                         Err(_) => break,
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let leftover = startup_dsr.flush_carry();
+                    if !leftover.is_empty() {
+                        let _ = tx.blocking_send(PtyReadEvent::Data(leftover));
                     }
                 }
                 let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
@@ -142,7 +174,7 @@ impl PtyHandle {
             pane_id,
             shell_pid,
             master: Mutex::new(Some(pair.master)),
-            writer: Mutex::new(Some(writer)),
+            writer,
             child_killer: Mutex::new(Some(killer)),
         });
 
@@ -230,6 +262,84 @@ impl PtyHandle {
                 let _ = killer.kill();
             }
         }
+    }
+}
+
+/// Intercepts the one-shot `ESC [ 6 n` (DSR) cursor-position probe that Windows ConPTY
+/// (`CreatePseudoConsole` with `PSEUDOCONSOLE_INHERIT_CURSOR`) emits immediately on spawn.
+///
+/// ConPTY blocks all child output until it receives `ESC [ <row> ; <col> R` on stdin.
+/// Answering and stripping this single startup probe inside `termond` ensures:
+/// - background/hidden tabs and headless daemon sessions never deadlock waiting for a UI,
+/// - xterm.js never sees the startup probe twice or injects a duplicate `\x1b[1;1R`,
+/// - any later `ESC [ 6 n` from interactive TUIs (e.g. `agy`, `vim`) passes straight through.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ConPtyStartupDsrFilter {
+    pending: bool,
+    bytes_seen: usize,
+    carry: Vec<u8>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ConPtyStartupDsrFilter {
+    const DSR: &'static [u8] = b"\x1b[6n";
+    const MAX_STARTUP_SCAN_BYTES: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            pending: true,
+            bytes_seen: 0,
+            carry: Vec::new(),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn flush_carry(&mut self) -> Vec<u8> {
+        self.pending = false;
+        std::mem::take(&mut self.carry)
+    }
+
+    /// Process a raw PTY output chunk. Returns `(bytes_to_forward, should_reply_cpr)`.
+    fn process(&mut self, incoming: &[u8]) -> (Vec<u8>, bool) {
+        if !self.pending {
+            return (incoming.to_vec(), false);
+        }
+
+        let mut combined = if self.carry.is_empty() {
+            incoming.to_vec()
+        } else {
+            let mut buf = std::mem::take(&mut self.carry);
+            buf.extend_from_slice(incoming);
+            buf
+        };
+
+        if let Some(pos) = combined
+            .windows(Self::DSR.len())
+            .position(|window| window == Self::DSR)
+        {
+            combined.drain(pos..pos + Self::DSR.len());
+            self.pending = false;
+            return (combined, true);
+        }
+
+        if self.bytes_seen.saturating_add(combined.len()) >= Self::MAX_STARTUP_SCAN_BYTES {
+            self.pending = false;
+            return (combined, false);
+        }
+
+        let max_prefix = (Self::DSR.len() - 1).min(combined.len());
+        for prefix_len in (1..=max_prefix).rev() {
+            if combined.ends_with(&Self::DSR[..prefix_len]) {
+                let split_at = combined.len() - prefix_len;
+                self.carry = combined.split_off(split_at);
+                break;
+            }
+        }
+        self.bytes_seen = self.bytes_seen.saturating_add(combined.len());
+        (combined, false)
     }
 }
 
@@ -1413,5 +1523,31 @@ mod tests {
             end_events.contains(&PaneSemanticEvent::ForegroundActivityChanged(None)),
             "finishing a leading-space command must clear ForegroundActivityChanged: {end_events:?}"
         );
+    }
+
+    #[test]
+    fn conpty_startup_dsr_filter_handles_exact_split_embedded_and_later_passthrough() {
+        // 1. Exact startup DSR chunk is stripped and triggers CPR reply once.
+        let mut filter = ConPtyStartupDsrFilter::new();
+        assert_eq!(filter.process(b"\x1b[6n"), (Vec::new(), true));
+        assert!(!filter.is_pending());
+        // Later DSR from an interactive TUI passes straight through untouched.
+        assert_eq!(filter.process(b"\x1b[6n"), (b"\x1b[6n".to_vec(), false));
+
+        // 2. Startup DSR split across reads + trailing prompt bytes.
+        let mut split = ConPtyStartupDsrFilter::new();
+        assert_eq!(
+            split.process(b"\x1b[?25l\x1b["),
+            (b"\x1b[?25l".to_vec(), false)
+        );
+        assert_eq!(split.process(b"6nPS C:\\> "), (b"PS C:\\> ".to_vec(), true));
+        assert!(!split.is_pending());
+
+        // 3. Auto-disables after 256 bytes if a shell never emits a startup DSR.
+        let mut no_dsr = ConPtyStartupDsrFilter::new();
+        let banner = vec![b'A'; 300];
+        assert_eq!(no_dsr.process(&banner), (banner, false));
+        assert!(!no_dsr.is_pending());
+        assert_eq!(no_dsr.process(b"\x1b[6n"), (b"\x1b[6n".to_vec(), false));
     }
 }

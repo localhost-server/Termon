@@ -500,11 +500,13 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
         if (cleared) return;
         cleared = true;
         replayingScrollbackRef.current = Math.max(0, replayingScrollbackRef.current - 1);
+        // Drain live PTY output only AFTER scrollback replay finishes so xterm query replies
+        // (e.g. Windows ConPTY / TUI DSR `\x1b[6n` -> `\x1b[1;1R`) are never swallowed.
+        drainDeferredLiveChunks();
       };
       terminal.write(output, done);
       const timer = window.setTimeout(done, 150);
       replayTimersRef.current.push(timer);
-      drainDeferredLiveChunks();
     };
 
     const fitAndNotify = () => {
