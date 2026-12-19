@@ -44,7 +44,7 @@ Search commands, folders, and captured output across every session in millisecon
 ![Termon Session History and Pane Time-Flow Lineage (1440p)](docs/media/termon-history-lineage-1440p.png)
 
 ### Theme Studio & Live Preview (`Ctrl+,`)
-Switch instantly across 9 curated themes — including **Termon Obsidian**, **BroCU Pitch Black (AMOLED)**, **Dracula**, **Tokyo Night**, **Gruvbox Dark**, **Nord**, **Monokai**, and **Clean Daylight** — plus live font size and real OS window opacity controls.
+Switch instantly across 12 curated dark, medium, and light themes — including **Termon Obsidian**, **BroCU Pitch Black (AMOLED)**, **Dracula**, **Tokyo Night**, **Gruvbox Dark**, **Nord**, **Monokai**, **Soft Slate**, **Dusk Sage**, **Clean Daylight**, and **Warm Paper** — plus live font size and real OS window opacity controls.
 
 ![Termon Theme Studio (1440p)](docs/media/termon-themes-1440p.png)
 
@@ -96,7 +96,7 @@ Download **`termon-0.1.0-macos-arm64.dmg`** from [GitHub Releases](https://githu
 - **Live Session History Explorer (`Ctrl+H`):** Search sessions, commands, outputs, and folder trails across all open windows in real time; filter by `Open` / `Closed` / `Failed` / Date; inspect full pane time-flow lineage; reopen exact closed splits or jump straight to active tabs.
 - **Command Log Sidebar (`Ctrl+Shift+L`):** Live chronological command log for the active pane with exit status badges, durations, folder breadcrumbs, expandable captured output, and click-to-jump scrollback.
 - **Anonymous / Incognito Windows (`Ctrl+Shift+N`):** Isolated dark-violet windows that persist zero SQLite history, zero scrollback, hide History & Recently Closed UI, and clean up linked anonymous AI CLI chats on close.
-- **Unified Settings & Theme Studio (`Ctrl+,`):** 9 built-in palettes, custom color pickers, live terminal preview, font size (`10px–28px`), real OS desktop window opacity (`0%–100%`), default shell & startup settings, 1-click **Set as Default Terminal**, **Shortcuts** reference, and **About** section.
+- **Unified Settings & Theme Studio (`Ctrl+,`):** 12 built-in dark, medium, and light palettes, custom color pickers, live terminal preview, font size (`10px–28px`), real OS desktop window opacity (`0%–100%`), default shell & startup settings, 1-click **Set as Default Terminal**, **Shortcuts** reference, and **About** section.
 - **Hardened Local Security:** Strict Tauri CSP, minimal JS capabilities, per-pane `TERMON_NONCE`-authenticated `OSC 633;E` shell integration, local-hostname-checked `OSC 7`, strict `http://`/`https://` `Ctrl+Click` link opener, and `0600` rotating debug logs (`~/.local/state/termon/logs/`).
 
 ---

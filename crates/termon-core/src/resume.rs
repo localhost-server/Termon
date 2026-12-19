@@ -723,11 +723,133 @@ pub fn suggest_resume_for_shell(
         });
     }
 
+    if base_lower == "screen" {
+        let suggested = build_screen_resume_command(argv, shell_syntax).unwrap_or(preserved);
+        return Some(ResumeSuggestion {
+            command: "screen".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "tmux" {
+        let suggested = build_tmux_resume_command(argv, shell_syntax).unwrap_or(preserved);
+        return Some(ResumeSuggestion {
+            command: "tmux".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
     Some(ResumeSuggestion {
         command: base_no_ext.to_string(),
         suggested_command: preserved,
         kind,
     })
+}
+
+fn build_screen_resume_command(argv: &[String], shell_syntax: ShellSyntax) -> Option<String> {
+    if argv.len() <= 1 {
+        return Some("screen -d -R".to_string());
+    }
+
+    // Respect explicit attach/query/control invocations as-is.
+    let has_attach_or_control = argv.iter().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-r" | "-R" | "-RR" | "-x" | "-d" | "-D" | "-ls" | "-list" | "-wipe" | "-X" | "-Q"
+        ) || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg[1..]
+                .chars()
+                .any(|c| matches!(c, 'r' | 'R' | 'x' | 'd' | 'D' | 'X' | 'Q')))
+    });
+    if has_attach_or_control {
+        return None;
+    }
+
+    // Simple `screen -S <name>` -> clean idiomatic `screen -d -R <name>` (reattaches if detached,
+    // or creates `<name>` if not running).
+    if argv.len() == 3 && argv[1] == "-S" && !argv[2].starts_with('-') {
+        let mut rebuilt = vec![
+            argv[0].clone(),
+            "-d".to_string(),
+            "-R".to_string(),
+            argv[2].clone(),
+        ];
+        // Normalize bare command basename for readability when argv[0] is `/usr/bin/screen`.
+        if command_basename(&rebuilt[0]).eq_ignore_ascii_case("screen") {
+            rebuilt[0] = "screen".to_string();
+        }
+        return format_argv_for_shell(&rebuilt, shell_syntax);
+    }
+
+    // `screen -S <name> <extra...>` or other creation flags -> insert `-d -R` after `screen`
+    // so GNU screen reattaches to the existing named session or creates it with the original args.
+    let mut rebuilt = Vec::with_capacity(argv.len() + 2);
+    rebuilt.push(
+        if command_basename(&argv[0]).eq_ignore_ascii_case("screen") {
+            "screen".to_string()
+        } else {
+            argv[0].clone()
+        },
+    );
+    rebuilt.push("-d".to_string());
+    rebuilt.push("-R".to_string());
+    rebuilt.extend(argv.iter().skip(1).cloned());
+    format_argv_for_shell(&rebuilt, shell_syntax)
+}
+
+fn build_tmux_resume_command(argv: &[String], shell_syntax: ShellSyntax) -> Option<String> {
+    if argv.len() <= 1 {
+        return Some("tmux new-session -A".to_string());
+    }
+
+    // Locate `new` or `new-session` subcommand (skipping any global tmux flags like `-L sock`).
+    let mut subcmd_idx = None;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if matches!(arg, "-f" | "-L" | "-S" | "-T" | "-c") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "new" | "new-session") {
+            subcmd_idx = Some(i);
+        }
+        break;
+    }
+
+    let idx = subcmd_idx?;
+    let sub_args = &argv[idx + 1..];
+    let already_has_attach_flag =
+        sub_args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| {
+                arg == "-A"
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('A'))
+            });
+    if already_has_attach_flag {
+        return None;
+    }
+
+    let mut rebuilt = Vec::with_capacity(argv.len() + 1);
+    for (pos, arg) in argv.iter().enumerate() {
+        if pos == 0 && command_basename(arg).eq_ignore_ascii_case("tmux") {
+            rebuilt.push("tmux".to_string());
+        } else {
+            rebuilt.push(arg.clone());
+        }
+        if pos == idx {
+            rebuilt.push("-A".to_string());
+        }
+    }
+    format_argv_for_shell(&rebuilt, shell_syntax)
 }
 
 fn has_subcommand(argv: &[String], subcommand: &str) -> bool {
@@ -1169,5 +1291,99 @@ mod tests {
 
         assert_eq!(extract_fg_cmd_argv_from_shell_line("cd /tmp"), None);
         assert_eq!(extract_fg_cmd_argv_from_shell_line("export FOO=1"), None);
+    }
+
+    #[test]
+    fn screen_and_tmux_suggest_idempotent_reattach_commands() {
+        let s_named = suggest_resume(
+            "screen",
+            &["screen".into(), "-S".into(), "myjob".into()],
+            true,
+            &[],
+        )
+        .expect("screen named");
+        assert_eq!(s_named.kind, ResumeKind::Relaunch);
+        assert_eq!(s_named.suggested_command, "screen -d -R myjob");
+
+        let s_extra = suggest_resume(
+            "/usr/bin/screen",
+            &[
+                "/usr/bin/screen".into(),
+                "-S".into(),
+                "myjob".into(),
+                "htop".into(),
+            ],
+            false,
+            &[],
+        )
+        .expect("screen extra");
+        assert_eq!(s_extra.suggested_command, "screen -d -R -S myjob htop");
+
+        let s_bare = suggest_resume("screen", &["screen".into()], false, &[]).expect("screen bare");
+        assert_eq!(s_bare.suggested_command, "screen -d -R");
+
+        let s_already = suggest_resume(
+            "screen",
+            &["screen".into(), "-x".into(), "shared".into()],
+            false,
+            &[],
+        )
+        .expect("screen already attach");
+        assert_eq!(s_already.suggested_command, "screen -x shared");
+
+        let t_new = suggest_resume(
+            "tmux",
+            &["tmux".into(), "new".into(), "-s".into(), "backend".into()],
+            true,
+            &[],
+        )
+        .expect("tmux new");
+        assert_eq!(t_new.kind, ResumeKind::Relaunch);
+        assert_eq!(t_new.suggested_command, "tmux new -A -s backend");
+
+        let t_new_session = suggest_resume(
+            "/usr/bin/tmux",
+            &[
+                "/usr/bin/tmux".into(),
+                "new-session".into(),
+                "-s".into(),
+                "api".into(),
+                "-c".into(),
+                "/srv/app".into(),
+            ],
+            true,
+            &[],
+        )
+        .expect("tmux new-session");
+        assert_eq!(
+            t_new_session.suggested_command,
+            "tmux new-session -A -s api -c /srv/app"
+        );
+
+        let t_already_a = suggest_resume(
+            "tmux",
+            &[
+                "tmux".into(),
+                "new-session".into(),
+                "-As".into(),
+                "api".into(),
+            ],
+            false,
+            &[],
+        )
+        .expect("tmux already -As");
+        assert_eq!(t_already_a.suggested_command, "tmux new-session -As api");
+
+        let t_bare = suggest_resume("tmux", &["tmux".into()], false, &[]).expect("tmux bare");
+        assert_eq!(t_bare.suggested_command, "tmux new-session -A");
+
+        let t_attach = suggest_resume(
+            "tmux",
+            &["tmux".into(), "attach".into(), "-t".into(), "api".into()],
+            false,
+            &[],
+        )
+        .expect("tmux attach");
+        assert_eq!(t_attach.suggested_command, "tmux attach -t api");
     }
 }
