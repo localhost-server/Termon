@@ -151,6 +151,64 @@ fn smart_resume_honors_custom_rules_first_and_generic_relaunch() {
 }
 
 #[test]
+fn smart_resume_covers_codex_gemini_opencode_aider_goose_and_custom_future_ai_clis() {
+    // OpenAI Codex CLI (multi-instance, bare + explicit session ID + Windows uppercase .EXE)
+    let codex_bare = suggest_resume("codex", &["codex".into()], true, &[]).unwrap();
+    assert_eq!(codex_bare.suggested_command, "codex resume --last");
+    assert_eq!(codex_bare.kind, ResumeKind::Relaunch);
+
+    let codex_id = suggest_resume(
+        "codex",
+        &["codex".into(), "resume".into(), "0195a1b2".into()],
+        true,
+        &[SmartResumeRule::new("codex", "codex resume --last")],
+    )
+    .unwrap();
+    assert_eq!(codex_id.suggested_command, "codex resume 0195a1b2");
+    assert_eq!(codex_id.kind, ResumeKind::Relaunch);
+
+    let codex_win = suggest_resume("C:\\Tools\\Codex.EXE", &["Codex.EXE".into()], true, &[])
+        .unwrap();
+    assert_eq!(codex_win.suggested_command, "codex resume --last");
+    assert_eq!(codex_win.kind, ResumeKind::Relaunch);
+
+    // Google Gemini CLI (@google/gemini-cli)
+    let gemini_bare = suggest_resume("gemini", &["gemini".into()], true, &[]).unwrap();
+    assert_eq!(gemini_bare.suggested_command, "gemini --resume");
+    assert_eq!(gemini_bare.kind, ResumeKind::Relaunch);
+
+    let gemini_id = suggest_resume(
+        "gemini",
+        &["gemini".into(), "--resume".into(), "latest".into()],
+        true,
+        &[SmartResumeRule::new("gemini", "gemini --resume")],
+    )
+    .unwrap();
+    assert_eq!(gemini_id.suggested_command, "gemini --resume latest");
+    assert_eq!(gemini_id.kind, ResumeKind::Relaunch);
+
+    // OpenCode, Aider, Goose
+    let opencode = suggest_resume("opencode", &["opencode".into()], true, &[]).unwrap();
+    assert_eq!(opencode.suggested_command, "opencode --continue");
+    assert_eq!(opencode.kind, ResumeKind::Relaunch);
+
+    let aider = suggest_resume("aider", &["aider".into()], true, &[]).unwrap();
+    assert_eq!(aider.suggested_command, "aider --restore-chat-history");
+    assert_eq!(aider.kind, ResumeKind::Relaunch);
+
+    let goose = suggest_resume("goose", &["goose".into()], true, &[]).unwrap();
+    assert_eq!(goose.suggested_command, "goose session --resume");
+    assert_eq!(goose.kind, ResumeKind::Relaunch);
+
+    // Any brand-new future AI CLI added by a user in smart_resume_rules always relaunches
+    let future_rules = vec![SmartResumeRule::new("future-ai", "future-ai --resume-last")];
+    let future_cli = suggest_resume("future-ai", &["future-ai".into()], true, &future_rules)
+        .unwrap();
+    assert_eq!(future_cli.suggested_command, "future-ai --resume-last");
+    assert_eq!(future_cli.kind, ResumeKind::Relaunch);
+}
+
+#[test]
 fn non_ascii_utf8_inputs_do_not_panic_in_osc7_or_resume() {
     let mut p = OscParser::new();
     // Byte index 7 inside "éééé" (2 bytes per char) must not panic, and valid UTF-8 OSC 7 works.

@@ -517,7 +517,20 @@ pub fn suggest_resume_for_shell(
 
     let base = command_basename(raw_cmd);
     let base_no_ext = strip_exe_suffix(base);
-    let is_multi_instance_cli = matches!(base_no_ext, "claude" | "agy");
+    let base_lower = base_no_ext.to_ascii_lowercase();
+    let is_multi_instance_cli = matches!(
+        base_lower.as_str(),
+        "claude"
+            | "agy"
+            | "codex"
+            | "gemini"
+            | "opencode"
+            | "aider"
+            | "goose"
+            | "amp"
+            | "kiro"
+            | "cline"
+    );
     let kind = if already_running && !is_multi_instance_cli {
         ResumeKind::AlreadyRunning
     } else {
@@ -533,17 +546,38 @@ pub fn suggest_resume_for_shell(
         format_argv_for_shell(&[raw_cmd.to_string()], shell_syntax)?
     };
 
-    // Preserve explicit conversation/session IDs for `agy` and `claude` even over generic rules.
-    if base_no_ext == "agy" && has_any_flag(argv, &["--resume", "--conversation", "-r", "--chat"]) {
+    // Preserve explicit conversation/session resume flags over generic rules.
+    if base_lower == "agy" && has_any_flag(argv, &["--resume", "--conversation", "-r", "--chat"]) {
         return Some(ResumeSuggestion {
             command: "agy".to_string(),
             suggested_command: preserved,
             kind: ResumeKind::Relaunch,
         });
     }
-    if base_no_ext == "claude" && has_any_flag(argv, &["--resume", "-r"]) {
+    if base_lower == "claude" && has_any_flag(argv, &["--resume", "-r"]) {
         return Some(ResumeSuggestion {
             command: "claude".to_string(),
+            suggested_command: preserved,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+    if base_lower == "codex" && has_subcommand(argv, "resume") {
+        return Some(ResumeSuggestion {
+            command: "codex".to_string(),
+            suggested_command: preserved,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+    if base_lower == "gemini" && has_any_flag(argv, &["--resume", "-r"]) {
+        return Some(ResumeSuggestion {
+            command: "gemini".to_string(),
+            suggested_command: preserved,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+    if base_lower == "opencode" && has_any_flag(argv, &["--session", "-s"]) {
+        return Some(ResumeSuggestion {
+            command: "opencode".to_string(),
             suggested_command: preserved,
             kind: ResumeKind::Relaunch,
         });
@@ -555,16 +589,19 @@ pub fn suggest_resume_for_shell(
         if rule_cmd.is_empty() || rule_resume.is_empty() || contains_control_char(rule_resume) {
             continue;
         }
-        if rule_cmd == raw_cmd || rule_cmd == base || rule_cmd == base_no_ext {
+        if rule_cmd.eq_ignore_ascii_case(raw_cmd)
+            || rule_cmd.eq_ignore_ascii_case(base)
+            || rule_cmd.eq_ignore_ascii_case(base_no_ext)
+        {
             return Some(ResumeSuggestion {
                 command: base_no_ext.to_string(),
                 suggested_command: rule_resume.to_string(),
-                kind,
+                kind: ResumeKind::Relaunch,
             });
         }
     }
 
-    if base_no_ext == "claude" {
+    if base_lower == "claude" {
         let has_resume_flag = has_any_flag(argv, &["--continue", "-c", "--resume", "-r"]);
         let suggested = if has_resume_flag {
             preserved
@@ -580,7 +617,7 @@ pub fn suggest_resume_for_shell(
         });
     }
 
-    if base_no_ext == "agy" {
+    if base_lower == "agy" {
         let has_resume_flag = has_any_flag(
             argv,
             &[
@@ -606,11 +643,93 @@ pub fn suggest_resume_for_shell(
         });
     }
 
+    if base_lower == "codex" {
+        let has_other_subcmd = argv.get(1).is_some_and(|arg| !arg.starts_with('-'));
+        let suggested = if has_other_subcmd {
+            preserved
+        } else if argv.len() > 1 {
+            format!("{preserved} resume --last")
+        } else {
+            "codex resume --last".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "codex".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "gemini" {
+        let suggested = if argv.len() > 1 {
+            format!("{preserved} --resume")
+        } else {
+            "gemini --resume".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "gemini".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "opencode" {
+        let has_resume_flag = has_any_flag(argv, &["--continue", "-c", "--session", "-s"]);
+        let suggested = if has_resume_flag {
+            preserved
+        } else if argv.len() > 1 {
+            format!("{preserved} --continue")
+        } else {
+            "opencode --continue".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "opencode".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "aider" {
+        let has_resume_flag = has_any_flag(argv, &["--restore-chat-history"]);
+        let suggested = if has_resume_flag {
+            preserved
+        } else if argv.len() > 1 {
+            format!("{preserved} --restore-chat-history")
+        } else {
+            "aider --restore-chat-history".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "aider".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "goose" {
+        let has_resume =
+            has_subcommand(argv, "session") || has_any_flag(argv, &["--resume", "-r"]);
+        let suggested = if has_resume {
+            preserved
+        } else {
+            "goose session --resume".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "goose".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
     Some(ResumeSuggestion {
         command: base_no_ext.to_string(),
         suggested_command: preserved,
         kind,
     })
+}
+
+fn has_subcommand(argv: &[String], subcommand: &str) -> bool {
+    argv.iter()
+        .skip(1)
+        .any(|arg| arg.eq_ignore_ascii_case(subcommand))
 }
 
 fn has_any_flag(argv: &[String], flags: &[&str]) -> bool {
