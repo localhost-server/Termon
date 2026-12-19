@@ -121,21 +121,21 @@ describe("CommandLogSidebar", () => {
       }),
       makeCommand({
         id: 3,
-        command_text: "tail -f server.log",
-        cwd: "/var/log",
+        command_text: "claude --continue",
+        cwd: "/home/alice/projects/api",
         started_at: t0 + 10000,
         ended_at: null,
         exit_code: null,
-        was_fg_at_close: false,
+        was_fg_at_close: true,
       }),
       makeCommand({
         id: 4,
-        command_text: "claude --continue",
-        cwd: "/home/alice/projects/api",
+        command_text: "tail -f server.log",
+        cwd: "/var/log",
         started_at: t0 + 20000,
         ended_at: null,
         exit_code: null,
-        was_fg_at_close: true,
+        was_fg_at_close: false,
       }),
     ];
 
@@ -469,6 +469,61 @@ describe("CommandLogSidebar", () => {
     // Expand live output_preview command and verify ANSI stripping
     await user.click(expandButtons[1]);
     expect(screen.getByText("live output")).toBeTruthy();
+  });
+
+  it("never shows stale running state for previous-session or superseded commands and shows dates for earlier days", () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    yesterday.setHours(11, 41, 0, 0);
+
+    const today = new Date();
+    today.setHours(12, 10, 0, 0);
+
+    const commands: CommandLogItem[] = [
+      makeCommand({
+        id: 101,
+        command_text: "agy --resume old",
+        started_at: yesterday.getTime(),
+        ended_at: null,
+        exit_code: null,
+        isPreviousSession: true,
+      }),
+      makeCommand({
+        id: 102,
+        command_text: "cls",
+        started_at: today.getTime() - 60_000,
+        ended_at: null,
+        exit_code: null,
+      }),
+      makeCommand({
+        id: 103,
+        command_text: "agy --resume live",
+        started_at: today.getTime(),
+        ended_at: null,
+        exit_code: null,
+      }),
+    ];
+
+    render(
+      <CommandLogSidebar
+        open={true}
+        commands={commands}
+        focusedPaneId="pane-1"
+      />,
+    );
+
+    // Only the latest live command should display "running"
+    const runningLabels = screen.getAllByText(/running/i);
+    expect(runningLabels).toHaveLength(1);
+    expect(runningLabels[0].textContent).toContain("12:10 · running");
+
+    // Previous session divider clearly indicates both directions
+    expect(screen.getByText(/↑ Previous session · Current session ↓/)).toBeTruthy();
+
+    // Earlier-day command includes its short month/day prefix instead of raw HH:MM
+    const expectedMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const expectedPrefix = `${expectedMonths[yesterday.getMonth()]} ${yesterday.getDate()}, 11:41`;
+    expect(screen.getByText(expectedPrefix)).toBeTruthy();
   });
 
   it("strips VT100 charset resets (ESC ( B) and stray control bytes from commands and outputs", () => {

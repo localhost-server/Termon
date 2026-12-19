@@ -964,3 +964,66 @@ fn folder_visits_and_history_trail_deduplicate_windows_slashes_trailing_sep_and_
     drop(store);
     cleanup_db_dir(&db_path);
 }
+
+#[test]
+fn commands_finalize_on_next_start_pane_close_and_startup_heal() {
+    let db_path = temp_db_path("cmd-finalize");
+    let store = Store::open(&db_path).unwrap();
+
+    store
+        .create_session("s1", "dev", &LayoutNode::leaf("p1"), Some("p1"), 1000)
+        .unwrap();
+    store
+        .create_pane("p1", "s1", None, None, None, "/bin/bash", "/home/dev", 1000)
+        .unwrap();
+
+    // Starting a second command automatically finalizes the prior unfinished command on the same pane.
+    let c1 = store
+        .insert_command_start("p1", "s1", "/home/dev", "agy --resume abc", 1010, Some(1))
+        .unwrap();
+    let c2 = store
+        .insert_command_start("p1", "s1", "/home/dev", "git status", 1050, Some(2))
+        .unwrap();
+
+    let cmds = store.inspect_session("s1").unwrap().unwrap().commands;
+    let r1 = cmds.iter().find(|c| c.id == c1).unwrap();
+    let r2 = cmds.iter().find(|c| c.id == c2).unwrap();
+    assert_eq!(r1.ended_at, Some(1050));
+    assert_eq!(r2.ended_at, None);
+
+    // Closing the pane finalizes its remaining open command.
+    store.close_pane("p1", 1100, false).unwrap();
+    let cmds_after_close = store.inspect_session("s1").unwrap().unwrap().commands;
+    assert_eq!(
+        cmds_after_close
+            .iter()
+            .find(|c| c.id == c2)
+            .unwrap()
+            .ended_at,
+        Some(1100)
+    );
+
+    // Simulate a legacy DB that already has a closed pane with an orphaned ended_at IS NULL row,
+    // and verify finalize_stale_undo_grace heals it automatically on daemon startup.
+    let c_orphan = store
+        .insert_command_start("p1", "s1", "/home/dev", "legacy-stuck", 1060, Some(3))
+        .unwrap();
+    assert_eq!(
+        store
+            .inspect_session("s1")
+            .unwrap()
+            .unwrap()
+            .commands
+            .iter()
+            .find(|c| c.id == c_orphan)
+            .unwrap()
+            .ended_at,
+        None
+    );
+    store.finalize_stale_undo_grace(1200).unwrap();
+    let healed = store.inspect_session("s1").unwrap().unwrap().commands;
+    assert!(healed.iter().all(|c| c.ended_at.is_some()));
+
+    drop(store);
+    cleanup_db_dir(&db_path);
+}

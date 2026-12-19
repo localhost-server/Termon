@@ -436,6 +436,11 @@ impl Store {
                  WHERE session_id = ?1 AND left_at IS NULL",
                 params![session_id, closed_at],
             )?;
+            tx.execute(
+                "UPDATE commands SET ended_at = MAX(started_at, ?2)
+                 WHERE session_id = ?1 AND ended_at IS NULL",
+                params![session_id, closed_at],
+            )?;
             insert_session_event_tx(
                 &tx,
                 session_id,
@@ -568,6 +573,11 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE folder_visits SET left_at = ?2 WHERE pane_id = ?1 AND left_at IS NULL",
+            params![pane_id, closed_at],
+        )?;
+        tx.execute(
+            "UPDATE commands SET ended_at = MAX(started_at, ?2)
+             WHERE pane_id = ?1 AND ended_at IS NULL",
             params![pane_id, closed_at],
         )?;
         insert_session_event_tx(
@@ -711,6 +721,8 @@ impl Store {
     }
 
     /// Insert a newly started command (automatically indexed into `commands_fts` via trigger).
+    /// Also finalizes any prior unfinished command on the same pane so at most one command per
+    /// pane can ever remain open (`ended_at IS NULL`).
     pub fn insert_command_start(
         &self,
         pane_id: &str,
@@ -720,7 +732,14 @@ impl Store {
         started_at: i64,
         scrollback_line_anchor: Option<i64>,
     ) -> Result<i64> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE commands
+             SET ended_at = MAX(started_at, ?2)
+             WHERE pane_id = ?1 AND ended_at IS NULL",
+            params![pane_id, started_at],
+        )?;
+        tx.execute(
             "INSERT INTO commands (
                 pane_id, session_id, cwd, command_text, started_at,
                 ended_at, exit_code, was_fg_at_close, output_blob,
@@ -735,7 +754,9 @@ impl Store {
                 scrollback_line_anchor
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
     }
 
     /// Finalize a command with its completion timestamp, exit code, and optional compressed output.
@@ -1144,6 +1165,36 @@ impl Store {
             "UPDATE sessions SET state = 'closed', closed_at = COALESCE(closed_at, ?1)
              WHERE state = 'undo_grace'",
             params![closed_at],
+        )?;
+        // Heal any stale unfinished commands belonging to already-closed panes.
+        tx.execute(
+            "UPDATE commands
+             SET ended_at = MAX(
+                 started_at,
+                 COALESCE((SELECT closed_at FROM panes WHERE panes.id = commands.pane_id), ?1)
+             )
+             WHERE ended_at IS NULL
+               AND pane_id IN (SELECT id FROM panes WHERE state = 'closed')",
+            params![closed_at],
+        )?;
+        // Heal any superseded unfinished commands where a newer command already started in the same pane.
+        tx.execute(
+            "UPDATE commands
+             SET ended_at = MAX(
+                 started_at,
+                 (SELECT MIN(c2.started_at) FROM commands c2
+                  WHERE c2.pane_id = commands.pane_id
+                    AND (c2.started_at > commands.started_at
+                         OR (c2.started_at = commands.started_at AND c2.id > commands.id)))
+             )
+             WHERE ended_at IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM commands c2
+                   WHERE c2.pane_id = commands.pane_id
+                     AND (c2.started_at > commands.started_at
+                          OR (c2.started_at = commands.started_at AND c2.id > commands.id))
+               )",
+            [],
         )?;
         tx.commit()?;
         Ok(())

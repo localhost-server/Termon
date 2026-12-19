@@ -204,12 +204,35 @@ async function decompressGzipBytes(blob: number[]): Promise<string | null> {
   }
 }
 
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
 function formatTime(timestampMs: number): string {
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return "--:--";
   const hours = String(date.getHours()).padStart(2, "0");
   const minutes = String(date.getMinutes()).padStart(2, "0");
-  return `${hours}:${minutes}`;
+  const now = new Date();
+  const isToday =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (isToday) {
+    return `${hours}:${minutes}`;
+  }
+  return `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}, ${hours}:${minutes}`;
 }
 
 function formatDuration(startedAt: number, endedAt: number | null): string | null {
@@ -239,7 +262,7 @@ interface StatusInfo {
   modifier: "success" | "error" | "running" | "stopped";
 }
 
-function getCommandStatus(cmd: CommandLogItem): StatusInfo {
+function getCommandStatus(cmd: CommandLogItem, canBeRunning: boolean): StatusInfo {
   if (cmd.exit_code === 0) {
     return { label: "✓", title: "Exited with code 0", modifier: "success" };
   }
@@ -253,7 +276,7 @@ function getCommandStatus(cmd: CommandLogItem): StatusInfo {
   if (cmd.was_fg_at_close) {
     return { label: "⏹", title: "Active when session closed", modifier: "stopped" };
   }
-  if (cmd.ended_at === null) {
+  if (cmd.ended_at === null && canBeRunning) {
     return { label: "▶", title: "Running", modifier: "running" };
   }
   return { label: "⏹", title: "Ended", modifier: "stopped" };
@@ -263,6 +286,7 @@ interface AnnotatedCommand {
   command: CommandLogItem;
   shortCwd: string;
   isPrevious: boolean;
+  isLatestInPane: boolean;
 }
 
 export function CommandLogSidebar({
@@ -314,10 +338,16 @@ export function CommandLogSidebar({
         : [...commands];
     relevant.sort((a, b) => a.started_at - b.started_at || a.id - b.id);
 
+    const lastIdxByPane = new Map<string, number>();
+    relevant.forEach((cmd, idx) => {
+      lastIdxByPane.set(cmd.pane_id, idx);
+    });
+
     return relevant.map((cmd, idx) => ({
       command: cmd,
       shortCwd: shortenCwd(cmd.cwd, homeDir),
       isPrevious: Boolean(cmd.isPreviousSession) || idx < previousSessionCount,
+      isLatestInPane: lastIdxByPane.get(cmd.pane_id) === idx,
     }));
   }, [commands, focusedPaneId, homeDir, previousSessionCount]);
 
@@ -525,9 +555,9 @@ export function CommandLogSidebar({
           </div>
         ) : (
           <ul className="command-log__list" aria-label="Command log">
-            {filteredCommands.map(({ command, shortCwd, isPrevious }, index) => {
+            {filteredCommands.map(({ command, shortCwd, isPrevious, isLatestInPane }, index) => {
               const isExpanded = expandedIds.has(command.id);
-              const status = getCommandStatus(command);
+              const status = getCommandStatus(command, !isPrevious && isLatestInPane);
               const duration = formatDuration(command.started_at, command.ended_at);
               const timeText = formatTime(command.started_at);
               const metaTime = duration
@@ -649,7 +679,7 @@ export function CommandLogSidebar({
 
                   {index === lastPreviousIdx && (
                     <div className="command-log__divider" role="separator">
-                      <span>Previous session</span>
+                      <span>↑ Previous session · Current session ↓</span>
                     </div>
                   )}
                 </li>

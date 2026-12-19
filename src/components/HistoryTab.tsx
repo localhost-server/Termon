@@ -267,7 +267,10 @@ function formatPaneSplitLabel(pane: PaneRecord): string {
   return pane.split_direction === "vertical" ? "Split ◫" : "Split ⬓";
 }
 
-function getCommandStatusBadge(cmd: CommandRecord): {
+function getCommandStatusBadge(
+  cmd: CommandRecord,
+  canBeRunning: boolean,
+): {
   label: string;
   title: string;
   modifier: "success" | "error" | "running" | "stopped";
@@ -285,7 +288,7 @@ function getCommandStatusBadge(cmd: CommandRecord): {
   if (cmd.was_fg_at_close) {
     return { label: "⏹", title: "Active when session closed", modifier: "stopped" };
   }
-  if (cmd.ended_at === null) {
+  if (cmd.ended_at === null && canBeRunning) {
     return { label: "▶", title: "Running", modifier: "running" };
   }
   return { label: "⏹", title: "Ended", modifier: "stopped" };
@@ -954,6 +957,27 @@ export function HistoryTab({
     return [...filtered].sort((a, b) => a.started_at - b.started_at || a.id - b.id);
   }, [inspection, inspectPaneFilter]);
 
+  const openPaneIds = useMemo(() => {
+    const open = new Set<string>();
+    if (!inspection) return open;
+    for (const pane of inspection.panes) {
+      if (pane.state === "active") {
+        open.add(pane.id);
+      }
+    }
+    return open;
+  }, [inspection]);
+
+  const latestCommandIdByPane = useMemo(() => {
+    const latest = new Map<string, number>();
+    if (!inspection) return latest;
+    const sorted = [...inspection.commands].sort((a, b) => a.started_at - b.started_at || a.id - b.id);
+    for (const cmd of sorted) {
+      latest.set(cmd.pane_id, cmd.id);
+    }
+    return latest;
+  }, [inspection]);
+
   const pendingClearLabel =
     CLEAR_RANGE_OPTIONS.find((opt) => opt.value === pendingClearRange)?.label ?? "";
 
@@ -1550,7 +1574,10 @@ export function HistoryTab({
                     <ul className="history-cmd-list">
                       {inspectedCommands.map((cmd) => {
                         const isExpanded = expandedCommandIds.has(cmd.id);
-                        const status = getCommandStatusBadge(cmd);
+                        const canBeRunning =
+                          openPaneIds.has(cmd.pane_id) &&
+                          latestCommandIdByPane.get(cmd.pane_id) === cmd.id;
+                        const status = getCommandStatusBadge(cmd, canBeRunning);
                         const duration = formatDuration(cmd.started_at, cmd.ended_at);
                         const timeMeta = duration
                           ? `${formatClock(cmd.started_at)} · ${duration}`
