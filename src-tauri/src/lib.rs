@@ -914,7 +914,7 @@ pub fn apply_set_as_default_terminal() -> Result<DefaultTerminalStatus, String> 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BridgeEvent {
     PtyData(PtyDataEvent),
-    DaemonEvent(DaemonEvent),
+    DaemonEvent(Box<DaemonEvent>),
 }
 
 type EventSink = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
@@ -1475,7 +1475,7 @@ impl DaemonConnection {
                                         }
                                     }
                                     Ok(DaemonMessage::Event(ev)) => {
-                                        sink(BridgeEvent::DaemonEvent(ev));
+                                        sink(BridgeEvent::DaemonEvent(Box::new(ev)));
                                     }
                                     Err(err) => {
                                         tracing::warn!(
@@ -1685,7 +1685,7 @@ fn app_event_sink(app: AppHandle) -> EventSink {
             }
         }
         BridgeEvent::DaemonEvent(ev) => {
-            if let Err(err) = app.emit(EVENT_DAEMON_EVENT, ev) {
+            if let Err(err) = app.emit(EVENT_DAEMON_EVENT, *ev) {
                 tracing::debug!(error = %err, "failed to emit termon://daemon-event");
             }
         }
@@ -3295,8 +3295,9 @@ mod tests {
             tokio::select! {
                 maybe_ev = ev_rx.recv() => {
                     match maybe_ev.expect("event channel open") {
-                        BridgeEvent::DaemonEvent(DaemonEvent::PaneTitleChanged { title, .. }) => {
-                            assert_eq!(title, "zsh");
+                        BridgeEvent::DaemonEvent(ev)
+                            if matches!(*ev, DaemonEvent::PaneTitleChanged { ref title, .. } if title == "zsh") =>
+                        {
                             received_daemon_event = true;
                         }
                         BridgeEvent::PtyData(PtyDataEvent { pane_id, data_b64 }) => {

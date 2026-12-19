@@ -122,6 +122,7 @@ const DEFAULT_CONFIG: Config = {
   startup_mode: "fresh_tab",
   alt_screen_passthrough: false,
   shell_integration: true,
+  smooth_scrolling: true,
   smart_resume_rules: [],
   custom_keybindings: {},
   theme: { ...DEFAULT_THEME_CONFIG },
@@ -3158,6 +3159,7 @@ export function App() {
                         altScreen={pane.altScreen}
                         keymapPreset={config.keymap_preset}
                         altScreenPassthrough={config.alt_screen_passthrough}
+                        smoothScrolling={config.smooth_scrolling ?? true}
                         terminalTheme={resolvedTheme.xtermTheme}
                         fontSize={resolvedTheme.config.font_size}
                         windowOpacityPct={resolvedTheme.config.window_opacity_pct}

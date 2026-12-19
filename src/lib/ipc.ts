@@ -128,6 +128,7 @@ export interface Config {
   startup_mode: StartupMode;
   alt_screen_passthrough: boolean;
   shell_integration: boolean;
+  smooth_scrolling?: boolean;
   smart_resume_rules: SmartResumeRule[];
   custom_keybindings: Record<string, string>;
   theme?: ThemeConfig;

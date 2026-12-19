@@ -187,6 +187,7 @@ export interface TerminalPaneProps {
   altScreen?: boolean;
   keymapPreset?: KeymapPreset;
   altScreenPassthrough?: boolean;
+  smoothScrolling?: boolean;
   terminalTheme?: ITheme;
   fontSize?: number;
   windowOpacityPct?: number;
@@ -242,6 +243,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     altScreen = false,
     keymapPreset = "browser",
     altScreenPassthrough = false,
+    smoothScrolling = true,
     terminalTheme,
     fontSize = 14,
     windowOpacityPct = 100,
@@ -274,6 +276,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
   const altScreenRef = useRef(altScreen);
   const keymapPresetRef = useRef<KeymapPreset>(keymapPreset);
   const altPassthroughRef = useRef(altScreenPassthrough);
+  const smoothScrollingRef = useRef(smoothScrolling);
   const restoredScrollbackRef = useRef(restoredScrollback);
   const liveReattachRef = useRef(liveReattach);
   const terminalThemeRef = useRef(terminalTheme);
@@ -290,6 +293,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
   altScreenRef.current = altScreen;
   keymapPresetRef.current = keymapPreset;
   altPassthroughRef.current = altScreenPassthrough;
+  smoothScrollingRef.current = smoothScrolling;
   restoredScrollbackRef.current = restoredScrollback;
   liveReattachRef.current = liveReattach;
   terminalThemeRef.current = terminalTheme;
@@ -386,6 +390,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       fontSize: fontSizeRef.current,
       lineHeight: 1.25,
       scrollback: 10_000,
+      smoothScrollDuration: 0,
       allowProposedApi: true,
       allowTransparency: windowOpacityRef.current < 100,
       ...(isWindowsHost ? { windowsPty: { backend: "conpty" as const, buildNumber: 22621 } } : {}),
@@ -589,6 +594,183 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       return false;
     });
 
+    // Silky fidget-spinner inertial wheel scrolling using fractional-row physics + crisp WebGL
+    // integer row stepping (zero CSS transform -> zero ghosting/blink; 0% CPU when idle;
+    // passes straight through in alt-screen TUIs like vim/htop/agy/claude)
+    let scrollVelocity = 0; // rows per 16.67ms frame
+    let virtualRow = 0;
+    let scrollRafId: number | null = null;
+    let lastScrollFrameTs = 0;
+    let lastWheelTs = 0;
+    let wheelAnchorX = 0;
+    let wheelAnchorY = 0;
+    let cursorBraking = false;
+
+    const getExactRowHeight = (): number => {
+      const screenEl = container.querySelector<HTMLElement>(".xterm-screen");
+      if (screenEl && terminal.rows > 0) {
+        const h = screenEl.getBoundingClientRect().height;
+        if (h > 0) {
+          return h / terminal.rows;
+        }
+      }
+      return Math.max(14, fontSizeRef.current * 1.25);
+    };
+
+    const stopInertiaScroll = () => {
+      scrollVelocity = 0;
+      cursorBraking = false;
+      if (scrollRafId !== null) {
+        window.cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
+    };
+
+    const applyVirtualRow = (rowPos: number, maxRow: number): number => {
+      const clampedRow = Math.max(0, Math.min(maxRow, rowPos));
+      const targetRow = Math.max(0, Math.min(maxRow, Math.round(clampedRow)));
+      if (terminal.buffer.active.viewportY !== targetRow) {
+        terminal.scrollToLine(targetRow);
+      }
+      return clampedRow;
+    };
+
+    const stepInertiaScroll = (now: number) => {
+      if (
+        !smoothScrollingRef.current ||
+        altScreenRef.current ||
+        terminal.buffer?.active?.type === "alternate"
+      ) {
+        stopInertiaScroll();
+        return;
+      }
+
+      const maxRow = terminal.buffer?.active?.baseY ?? 0;
+      if (maxRow <= 0) {
+        stopInertiaScroll();
+        return;
+      }
+
+      const dtFactor =
+        lastScrollFrameTs > 0
+          ? Math.max(0.2, Math.min(2.2, (now - lastScrollFrameTs) / 16.6667))
+          : 1;
+      lastScrollFrameTs = now;
+
+      virtualRow = Math.max(0, Math.min(maxRow, virtualRow + scrollVelocity * dtFactor));
+      applyVirtualRow(virtualRow, maxRow);
+
+      const hitTop = virtualRow <= 0 && scrollVelocity <= 0;
+      const hitBottom = virtualRow >= maxRow && scrollVelocity >= 0;
+      if (hitTop || hitBottom) {
+        stopInertiaScroll();
+        return;
+      }
+
+      // Silky low-friction fidget-spinner exponential decay (~750ms coast),
+      // or smooth rapid cushion brake when the user deliberately moves the cursor (>30px)
+      const decay = cursorBraking ? 0.64 : 0.935;
+      scrollVelocity *= Math.pow(decay, dtFactor);
+
+      const stopThreshold = cursorBraking ? 0.08 : 0.025;
+      if (Math.abs(scrollVelocity) < stopThreshold) {
+        stopInertiaScroll();
+        return;
+      }
+
+      scrollRafId = window.requestAnimationFrame(stepInertiaScroll);
+    };
+
+    const handleSmoothWheel = (event: WheelEvent) => {
+      if (!smoothScrollingRef.current) {
+        stopInertiaScroll();
+        return;
+      }
+      if (event.ctrlKey || event.metaKey) return;
+      if (altScreenRef.current || terminal.buffer?.active?.type === "alternate") {
+        stopInertiaScroll();
+        return;
+      }
+      if (Math.abs(event.deltaX) > Math.abs(event.deltaY) || event.deltaY === 0) return;
+
+      const maxRow = terminal.buffer?.active?.baseY ?? 0;
+      if (maxRow <= 0) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+
+      lastWheelTs = performance.now();
+      wheelAnchorX = event.clientX;
+      wheelAnchorY = event.clientY;
+      cursorBraking = false;
+
+      const rowHeight = getExactRowHeight();
+      const isMicroTouchpad = event.deltaMode === 0 && Math.abs(event.deltaY) < 22;
+      let deltaRows: number;
+      if (event.deltaMode === 1) {
+        deltaRows = event.deltaY * 1.35;
+      } else if (event.deltaMode === 2) {
+        deltaRows = event.deltaY * Math.max(4, terminal.rows * 0.85);
+      } else if (isMicroTouchpad) {
+        deltaRows = (event.deltaY / rowHeight) * 1.15;
+      } else {
+        deltaRows = (event.deltaY / rowHeight) * 1.05;
+      }
+      if (event.shiftKey) {
+        deltaRows *= 2.5;
+      }
+
+      if (scrollRafId === null) {
+        virtualRow = terminal.buffer.active.viewportY;
+      }
+
+      // Snappy instant reversal if user flips scroll direction mid-spin
+      if (scrollVelocity !== 0 && Math.sign(scrollVelocity) !== Math.sign(deltaRows)) {
+        scrollVelocity = 0;
+        virtualRow = terminal.buffer.active.viewportY;
+      }
+
+      // Micro touchpad gestures glide gently; discrete wheel flicks spin up smoothly like a fidget spinner
+      const impulseFactor = isMicroTouchpad ? 0.22 : 0.145;
+      const spinBoost = isMicroTouchpad ? 1.0 : 1 + Math.min(1.75, Math.abs(scrollVelocity) / 4.5);
+      const maxSpeedRows = event.shiftKey ? 24 : 16;
+      scrollVelocity = Math.max(
+        -maxSpeedRows,
+        Math.min(maxSpeedRows, scrollVelocity + deltaRows * impulseFactor * spinBoost),
+      );
+
+      // Step immediately on the input tick for crisp zero-latency response
+      virtualRow = applyVirtualRow(virtualRow + scrollVelocity * 0.5, maxRow);
+
+      if (scrollRafId === null) {
+        lastScrollFrameTs = performance.now();
+        scrollRafId = window.requestAnimationFrame(stepInertiaScroll);
+      }
+    };
+
+    const handleSmoothPointerMove = (event: PointerEvent) => {
+      if (scrollRafId === null || cursorBraking) return;
+      const now = performance.now();
+      // Ignore accidental hand/finger wobble during the active wheel flick (<90ms)
+      if (now - lastWheelTs < 90) {
+        wheelAnchorX = event.clientX;
+        wheelAnchorY = event.clientY;
+        return;
+      }
+      const dist = Math.hypot(event.clientX - wheelAnchorX, event.clientY - wheelAnchorY);
+      if (dist > 30) {
+        cursorBraking = true;
+      }
+    };
+
+    container.addEventListener("wheel", handleSmoothWheel, { capture: true, passive: false });
+    container.addEventListener("pointermove", handleSmoothPointerMove, {
+      capture: true,
+      passive: true,
+    });
+    container.addEventListener("pointerdown", stopInertiaScroll, { capture: true, passive: true });
+    container.addEventListener("keydown", stopInertiaScroll, { capture: true, passive: true });
+
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
@@ -598,6 +780,11 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     }
 
     return () => {
+      stopInertiaScroll();
+      container.removeEventListener("wheel", handleSmoothWheel, { capture: true });
+      container.removeEventListener("pointermove", handleSmoothPointerMove, { capture: true });
+      container.removeEventListener("pointerdown", stopInertiaScroll, { capture: true });
+      container.removeEventListener("keydown", stopInertiaScroll, { capture: true });
       for (const timer of replayTimersRef.current) {
         window.clearTimeout(timer);
       }

@@ -1006,6 +1006,46 @@ export function SettingsTab({
                   <span className="settings-number-unit">seconds</span>
                 </div>
               </div>
+
+              <div className="settings-divider" />
+
+              <div className="settings-control-row">
+                <div className="settings-control-row__info">
+                  <span className="settings-control-row__label">Smooth Inertial Scrolling</span>
+                  <span className="settings-control-row__hint">
+                    Adds silky momentum glide to wheel scrolling with a smart cursor-move brake
+                    (passes straight through in <code>vim</code>, <code>htop</code>, and AI TUIs).
+                  </span>
+                </div>
+                <div
+                  className="settings-segmented"
+                  role="radiogroup"
+                  aria-label="Smooth Inertial Scrolling"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={config.smooth_scrolling ?? true}
+                    className={`settings-segmented__btn${
+                      (config.smooth_scrolling ?? true) ? " settings-segmented__btn--active" : ""
+                    }`}
+                    onClick={() => applyConfigUpdate({ smooth_scrolling: true })}
+                  >
+                    On
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!(config.smooth_scrolling ?? true)}
+                    className={`settings-segmented__btn${
+                      !(config.smooth_scrolling ?? true) ? " settings-segmented__btn--active" : ""
+                    }`}
+                    onClick={() => applyConfigUpdate({ smooth_scrolling: false })}
+                  >
+                    Off
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div className="settings-card">
