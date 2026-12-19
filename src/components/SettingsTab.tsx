@@ -580,7 +580,7 @@ export function SettingsTab({
                     color: resolvedTheme.effectiveColors.uiText,
                   }}
                 >
-                  TerManager
+                  termon
                 </span>
                 <span
                   className="settings-preview__tab"
