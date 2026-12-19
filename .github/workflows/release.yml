@@ -10,6 +10,16 @@ on:
         description: "Release tag to attach artifacts to (e.g. v0.1.0)"
         required: true
         default: "v0.1.0"
+      platform:
+        description: "Target platform(s) to build and update"
+        type: choice
+        required: true
+        default: "all"
+        options:
+          - all
+          - windows
+          - linux
+          - macos
 
 permissions:
   contents: write
@@ -18,22 +28,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare-matrix:
+    name: Prepare Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      platform: ${{ steps.select.outputs.platform }}
+    steps:
+      - name: Select target platform matrix
+        id: select
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TARGET="${{ github.event.inputs.platform }}"
+          else
+            TARGET="all"
+          fi
+          case "${TARGET}" in
+            windows)
+              MATRIX='[{"label":"Windows x86_64","os":"windows-latest","platform":"windows-x86_64"}]'
+              ;;
+            linux)
+              MATRIX='[{"label":"Linux x86_64","os":"ubuntu-latest","platform":"linux-x86_64"}]'
+              ;;
+            macos)
+              MATRIX='[{"label":"macOS arm64","os":"macos-latest","platform":"macos-arm64"}]'
+              ;;
+            *)
+              TARGET="all"
+              MATRIX='[{"label":"Linux x86_64","os":"ubuntu-latest","platform":"linux-x86_64"},{"label":"macOS arm64","os":"macos-latest","platform":"macos-arm64"},{"label":"Windows x86_64","os":"windows-latest","platform":"windows-x86_64"}]'
+              ;;
+          esac
+          echo "platform=${TARGET}" >> "$GITHUB_OUTPUT"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
   build-release:
     name: Build Release (${{ matrix.label }})
+    needs: prepare-matrix
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: Linux x86_64
-            os: ubuntu-latest
-            platform: linux-x86_64
-          - label: macOS arm64
-            os: macos-latest
-            platform: macos-arm64
-          - label: Windows x86_64
-            os: windows-latest
-            platform: windows-x86_64
+        include: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
 
     steps:
       - name: Checkout
@@ -219,20 +254,14 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-release
+    needs: [prepare-matrix, build-release]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform artifacts
+      - name: Download built platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: all-artifacts
           merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt
-        working-directory: all-artifacts
-        run: |
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Resolve release tag
         id: meta
@@ -243,6 +272,38 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate or merge SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ needs.prepare-matrix.outputs.platform }}"
+          rm -f all-artifacts/SHA256SUMS.txt
+
+          (cd all-artifacts && sha256sum * > ../new_sums.txt)
+
+          if [[ "${TARGET}" != "all" ]] && gh release download "${TAG}" -p "SHA256SUMS.txt" -O existing_sums.txt -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          merged = {}
+          for line in Path("existing_sums.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.strip().split(None, 1)
+              if len(parts) == 2:
+                  merged[parts[1].lstrip("*")] = parts[0]
+          for line in Path("new_sums.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.strip().split(None, 1)
+              if len(parts) == 2:
+                  merged[parts[1].lstrip("*")] = parts[0]
+          out = "\n".join(f"{merged[name]}  {name}" for name in sorted(merged)) + "\n"
+          Path("all-artifacts/SHA256SUMS.txt").write_text(out, encoding="utf-8")
+          PY
+          else
+            LC_ALL=C sort -k2 new_sums.txt > all-artifacts/SHA256SUMS.txt
+          fi
+
+          cat all-artifacts/SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
         env:
