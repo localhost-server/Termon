@@ -20,18 +20,19 @@ pub(super) fn inspect_shell_process(shell_pid: u32, _tty_fg_pgrp: Option<i32>) -
     let descendants = collect_descendant_pids(&sys, shell_pid);
     // Filter out Windows ConPTY console host helpers (`conhost.exe`, `OpenConsole.exe`) so idle
     // PowerShell / cmd tabs are not falsely flagged as running an active user foreground job.
-    let user_descendants: Vec<u32> = descendants
+    let user_descendants: Vec<(u32, Option<u32>)> = descendants
         .iter()
         .copied()
-        .filter(|&pid| {
-            sys.process(Pid::from_u32(pid))
-                .is_some_and(|p| !is_windows_console_helper(&p.name().to_string_lossy()))
+        .filter_map(|pid| {
+            let proc_info = sys.process(Pid::from_u32(pid))?;
+            if is_windows_console_helper(&proc_info.name().to_string_lossy()) {
+                return None;
+            }
+            Some((pid, proc_info.parent().map(Pid::as_u32)))
         })
         .collect();
-    let fg_proc = user_descendants
-        .iter()
-        .rev()
-        .find_map(|&pid| sys.process(Pid::from_u32(pid)));
+    let fg_proc =
+        select_fg_pid(shell_pid, &user_descendants).and_then(|pid| sys.process(Pid::from_u32(pid)));
 
     let (fg_pid, fg_cmd, fg_argv) = match fg_proc {
         Some(proc_info) => {
@@ -50,7 +51,10 @@ pub(super) fn inspect_shell_process(shell_pid: u32, _tty_fg_pgrp: Option<i32>) -
     let cwd: Option<PathBuf> = fg_proc
         .and_then(|p| p.cwd().map(PathBuf::from))
         .or_else(|| shell_proc.cwd().map(PathBuf::from));
-    let same_session_pgrps: Vec<i32> = user_descendants.iter().map(|&pid| pid as i32).collect();
+    let same_session_pgrps: Vec<i32> = user_descendants
+        .iter()
+        .map(|&(pid, _)| pid as i32)
+        .collect();
     let has_active_jobs = !user_descendants.is_empty();
 
     ProcessSnapshot {
@@ -69,6 +73,19 @@ fn is_windows_console_helper(name: &str) -> bool {
         lower.as_str(),
         "conhost.exe" | "conhost" | "openconsole.exe" | "openconsole"
     )
+}
+
+/// Select the primary foreground process from BFS-ordered non-helper descendants.
+///
+/// Prefers a direct child of `shell_pid` (matching `linux.rs` and `macos.rs`), falling back to
+/// the shallowest non-helper descendant in BFS order rather than the deepest grandchild (e.g. a
+/// Python MCP server spawned by an AI CLI).
+fn select_fg_pid(shell_pid: u32, user_descendants: &[(u32, Option<u32>)]) -> Option<u32> {
+    user_descendants
+        .iter()
+        .enumerate()
+        .min_by_key(|&(bfs_idx, &(pid, parent))| (parent != Some(shell_pid), bfs_idx, pid))
+        .map(|(_, &(pid, _))| pid)
 }
 
 pub(super) fn same_session_pgrps(shell_pid: u32) -> Vec<i32> {
@@ -128,4 +145,27 @@ fn collect_descendant_pids(sys: &System, root_pid: u32) -> Vec<u32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_fg_pid_prefers_direct_shell_child_over_deep_grandchild_subprocesses() {
+        // Tree: shell (100) -> cli.exe (200) -> python.exe MCP server (50, recycled smaller PID)
+        let shell_pid = 100;
+        let bfs_user_descendants = vec![(200, Some(100)), (50, Some(200))];
+        assert_eq!(select_fg_pid(shell_pid, &bfs_user_descendants), Some(200));
+
+        // Tree when console helper sits above cli.exe: shell (100) -> [conhost 120 filtered] -> cli.exe (200) -> helper.exe (50)
+        let fallback_descendants = vec![(200, Some(120)), (50, Some(200))];
+        assert_eq!(select_fg_pid(shell_pid, &fallback_descendants), Some(200));
+
+        // Idle shell with only filtered console helpers has no fg_pid.
+        assert_eq!(select_fg_pid(shell_pid, &[]), None);
+        assert!(is_windows_console_helper("conhost.exe"));
+        assert!(is_windows_console_helper("OpenConsole.exe"));
+        assert!(!is_windows_console_helper("agy.exe"));
+    }
 }
