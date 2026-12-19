@@ -307,9 +307,54 @@ async fn windows_conpty_powershell_hooks_interactive_input_and_idle_close() {
         .wait_for_pty_contains(&pane_id, "ECHO:typed_in_conpty", Duration::from_secs(15))
         .await;
 
+    // Verify a PowerShell ParserError (e.g. invalid syntax) is recorded with a non-zero exit code
+    // rather than `0`, and that History folder_trail stays cleanly deduplicated to 1 entry.
+    client
+        .send_pty(&pane_id, b"'C:\\nonexistent.exe' --bad-flag\r")
+        .await;
+    client
+        .wait_for_pty_contains(&pane_id, "ParserError", Duration::from_secs(15))
+        .await;
+    // Run one more simple command so PowerShell emits OSC 133;D for the failed command.
+    client
+        .send_pty(&pane_id, b"Write-Output 'AFTER_PARSE_ERR'\r")
+        .await;
+    client
+        .wait_for_pty_contains(&pane_id, "AFTER_PARSE_ERR", Duration::from_secs(15))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let inspection = match client
+        .request(ClientRequest::InspectSession {
+            session_id: session_id.clone(),
+        })
+        .await
+    {
+        DaemonResponse::SessionInspection { inspection } => {
+            inspection.expect("expected session inspection")
+        }
+        other => panic!("expected SessionInspection, got {other:?}"),
+    };
+    let parse_err_cmd = inspection
+        .commands
+        .iter()
+        .find(|c| c.command_text.contains("--bad-flag"))
+        .expect("expected recorded ParserError command");
+    assert_ne!(
+        parse_err_cmd.exit_code,
+        Some(0),
+        "PowerShell ParserError must NOT be recorded with exit code 0: {parse_err_cmd:?}"
+    );
+    assert_eq!(
+        inspection.folder_visits.len(),
+        1,
+        "staying in one Windows folder must produce exactly 1 folder_visit, got: {:?}",
+        inspection.folder_visits
+    );
+
     // Wait briefly for prompt return, then verify closing an idle PowerShell tab does NOT
     // falsely enter Undo Grace due to `conhost.exe` / `OpenConsole.exe` helper processes.
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     match client
         .request(ClientRequest::CloseSession {
             session_id: session_id.clone(),

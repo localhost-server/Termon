@@ -668,6 +668,7 @@ impl Store {
         path: &str,
         entered_at: i64,
     ) -> Result<FolderVisitRecord> {
+        let normalized = normalize_stored_path(path);
         let tx = self.conn.unchecked_transaction()?;
         let current_open: Option<FolderVisitRecord> = tx
             .query_row(
@@ -681,7 +682,7 @@ impl Store {
             .optional()?;
 
         if let Some(existing) = current_open {
-            if existing.path == path {
+            if paths_equivalent(&existing.path, &normalized) {
                 tx.commit()?;
                 return Ok(existing);
             }
@@ -694,7 +695,7 @@ impl Store {
         tx.execute(
             "INSERT INTO folder_visits (pane_id, session_id, path, entered_at, left_at)
              VALUES (?1, ?2, ?3, ?4, NULL)",
-            params![pane_id, session_id, path, entered_at],
+            params![pane_id, session_id, &normalized, entered_at],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -703,7 +704,7 @@ impl Store {
             id,
             pane_id: pane_id.to_string(),
             session_id: session_id.to_string(),
-            path: path.to_string(),
+            path: normalized,
             entered_at,
             left_at: None,
         })
@@ -1064,7 +1065,8 @@ impl Store {
                  ORDER BY entered_at ASC, id ASC",
             )?;
             let rows = stmt.query_map(params![session_id], row_to_folder_visit)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let raw_visits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            dedup_folder_visits(raw_visits)
         };
 
         let commands = {
@@ -2043,13 +2045,16 @@ fn summarize_sessions_tx(
         let (cmd_count, failed_count): (i64, i64) =
             stmt_cmds.query_row(params![&session.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
 
-        let mut folder_trail = Vec::new();
+        let mut folder_trail: Vec<String> = Vec::new();
         let folder_rows =
             stmt_folders.query_map(params![&session.id], |row| row.get::<_, String>(0))?;
         for path_res in folder_rows {
-            let path = path_res?;
-            if folder_trail.last().is_none_or(|prev| prev != &path) {
-                folder_trail.push(path);
+            let normalized = normalize_stored_path(&path_res?);
+            if folder_trail
+                .last()
+                .is_none_or(|prev| !paths_equivalent(prev, &normalized))
+            {
+                folder_trail.push(normalized);
             }
         }
 
@@ -2192,4 +2197,114 @@ fn clear_history_since_ts_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Normalize a working directory path for consistent storage and cross-format deduplication.
+///
+/// - Windows drive paths (`C:/Users/Alice/Proj/`, `c:\Users\Alice\Proj\`) normalize drive letters
+///   to uppercase, unify separators to `\`, collapse duplicate separators, and strip trailing `\`
+///   (preserving drive roots like `C:\`).
+/// - Windows UNC paths (`\\server\share\dir\`) unify separators to `\` and strip trailing `\`.
+/// - POSIX paths (`/home/dev/proj/`) strip trailing `/` (preserving `/`).
+pub fn normalize_stored_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let bytes = trimmed.as_bytes();
+    let is_windows_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'));
+    let is_windows_unc = trimmed.starts_with(r"\\");
+
+    if is_windows_drive {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let rest = &trimmed[2..];
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push(drive);
+        out.push(':');
+        let mut prev_sep = false;
+        for ch in rest.chars() {
+            if ch == '/' || ch == '\\' {
+                if !prev_sep {
+                    out.push('\\');
+                    prev_sep = true;
+                }
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        if out.len() == 2 {
+            out.push('\\');
+        } else {
+            while out.len() > 3 && out.ends_with('\\') {
+                out.pop();
+            }
+        }
+        return out;
+    }
+
+    if is_windows_unc {
+        let mut out = String::from(r"\\");
+        let mut prev_sep = false;
+        for ch in trimmed[2..].chars() {
+            if ch == '/' || ch == '\\' {
+                if !prev_sep {
+                    out.push('\\');
+                    prev_sep = true;
+                }
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        while out.len() > 2 && out.ends_with('\\') {
+            out.pop();
+        }
+        return out;
+    }
+
+    let mut out = trimmed.to_string();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// Compare two paths for semantic equality (normalizing slashes/trailing separators, and comparing
+/// Windows drive/UNC paths case-insensitively).
+pub fn paths_equivalent(a: &str, b: &str) -> bool {
+    let na = normalize_stored_path(a);
+    let nb = normalize_stored_path(b);
+    let is_win = |s: &str| {
+        let b = s.as_bytes();
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with(r"\\")
+    };
+    if is_win(&na) || is_win(&nb) {
+        na.eq_ignore_ascii_case(&nb)
+    } else {
+        na == nb
+    }
+}
+
+fn dedup_folder_visits(visits: Vec<FolderVisitRecord>) -> Vec<FolderVisitRecord> {
+    let mut out: Vec<FolderVisitRecord> = Vec::with_capacity(visits.len());
+    for mut visit in visits {
+        visit.path = normalize_stored_path(&visit.path);
+        if let Some(prev) = out
+            .iter_mut()
+            .rev()
+            .find(|v| v.pane_id == visit.pane_id)
+            .filter(|v| paths_equivalent(&v.path, &visit.path))
+        {
+            // Collapse consecutive equivalent visits on the same pane while preserving latest left_at.
+            prev.left_at = visit.left_at;
+            continue;
+        }
+        out.push(visit);
+    }
+    out
 }

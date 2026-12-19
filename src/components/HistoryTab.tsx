@@ -291,6 +291,17 @@ function getCommandStatusBadge(cmd: CommandRecord): {
   return { label: "⏹", title: "Ended", modifier: "stopped" };
 }
 
+function formatSessionDisplayTitle(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "shell";
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+    if (/^(?:powershell|pwsh)\.exe$/i.test(base)) return "PowerShell";
+    if (/^cmd\.exe$/i.test(base)) return "Command Prompt";
+  }
+  return trimmed;
+}
+
 function matchesClientFilter(
   summary: HistorySessionSummary,
   query: string,
@@ -1147,7 +1158,7 @@ export function HistoryTab({
                   const isOpen = session.state === "active";
                   const isUndoGrace = session.state === "undo_grace";
                   const isSelected = inspectedSessionId === session.id;
-                  const title = session.title || "shell";
+                  const title = formatSessionDisplayTitle(session.title);
                   const shortFolders = summary.folder_trail.map((p) => shortenCwd(p, homeDir));
 
                   return (
@@ -1272,7 +1283,7 @@ export function HistoryTab({
           <div className="history-drawer__header">
             <div className="history-drawer__title-group">
               <h2 className="history-drawer__title">
-                {inspection?.session.title || "Session Inspector"}
+                {inspection ? formatSessionDisplayTitle(inspection.session.title) : "Session Inspector"}
               </h2>
               {inspection && (
                 <span

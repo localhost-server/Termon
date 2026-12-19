@@ -868,3 +868,90 @@ fn collects_unreferenced_ai_links_on_delete_and_finalizes_stale_undo_grace() {
     drop(store);
     cleanup_db_dir(&db_path);
 }
+
+#[test]
+fn folder_visits_and_history_trail_deduplicate_windows_slashes_trailing_sep_and_case() {
+    let db_path = temp_db_path("win-folder-dedup");
+    let store = Store::open(&db_path).expect("open store");
+
+    store
+        .create_session(
+            "s-win",
+            "PowerShell",
+            &LayoutNode::leaf("p-win"),
+            Some("p-win"),
+            1000,
+        )
+        .unwrap();
+    store
+        .create_pane(
+            "p-win",
+            "s-win",
+            None,
+            None,
+            None,
+            "powershell.exe",
+            r"C:\Users\Alice\OneDrive\Desktop\Test\",
+            1000,
+        )
+        .unwrap();
+
+    // Alternate backslash + trailing slash, forward slash, and lowercase drive/path repeatedly.
+    let v1 = store
+        .record_folder_visit(
+            "p-win",
+            "s-win",
+            r"C:\Users\Alice\OneDrive\Desktop\Test\",
+            1000,
+        )
+        .unwrap();
+    let v2 = store
+        .record_folder_visit(
+            "p-win",
+            "s-win",
+            "C:/Users/Alice/OneDrive/Desktop/Test",
+            1010,
+        )
+        .unwrap();
+    let v3 = store
+        .record_folder_visit(
+            "p-win",
+            "s-win",
+            r"c:\users\alice\onedrive\desktop\test\",
+            1020,
+        )
+        .unwrap();
+
+    assert_eq!(v1.id, v2.id);
+    assert_eq!(v1.id, v3.id);
+    assert_eq!(v1.path, r"C:\Users\Alice\OneDrive\Desktop\Test");
+
+    // Moving to a different folder records a second entry, normalized cleanly.
+    let v4 = store
+        .record_folder_visit("p-win", "s-win", "C:/Users/Alice/Projects/", 1030)
+        .unwrap();
+    assert_ne!(v4.id, v1.id);
+    assert_eq!(v4.path, r"C:\Users\Alice\Projects");
+
+    let history = store
+        .list_history_sessions(&HistoryFilter::default())
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].folder_trail,
+        vec![
+            r"C:\Users\Alice\OneDrive\Desktop\Test".to_string(),
+            r"C:\Users\Alice\Projects".to_string(),
+        ]
+    );
+
+    let inspected = store.inspect_session("s-win").unwrap().unwrap();
+    assert_eq!(inspected.folder_visits.len(), 2);
+    assert_eq!(
+        inspected.folder_visits[0].path,
+        r"C:\Users\Alice\OneDrive\Desktop\Test"
+    );
+
+    drop(store);
+    cleanup_db_dir(&db_path);
+}

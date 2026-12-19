@@ -221,6 +221,8 @@ if (-not (Get-Variable -Name __TermonHooked -Scope Global -ErrorAction SilentlyC
     $global:__TermonHooked = $true
     $global:__TermonOrigPrompt = $function:prompt
     $global:__TermonHasRanCommand = $false
+    $global:__TermonLastErrorCount = $global:Error.Count
+    $global:__TermonLastErrorHead = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
 
     if (Get-Command PSConsoleHostReadLine -ErrorAction SilentlyContinue) {
         $global:__TermonOrigReadLine = $function:PSConsoleHostReadLine
@@ -231,6 +233,8 @@ if (-not (Get-Variable -Name __TermonHooked -Scope Global -ErrorAction SilentlyC
                 $a = [char]7
                 $encodedCmd = [Uri]::EscapeDataString($line)
                 $nonce = if ($env:TERMON_NONCE) { $env:TERMON_NONCE } else { "" }
+                $global:__TermonLastErrorCount = $global:Error.Count
+                $global:__TermonLastErrorHead = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
                 [Console]::Write("${e}]633;E;${encodedCmd};${nonce}${a}${e}]133;C${a}")
                 $global:__TermonHasRanCommand = $true
             }
@@ -240,7 +244,17 @@ if (-not (Get-Variable -Name __TermonHooked -Scope Global -ErrorAction SilentlyC
 
     function global:prompt {
         $origSuccess = $?
-        $ec = if ($origSuccess) { 0 } elseif ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 1 }
+        $hadNewError = ($global:Error.Count -gt 0) -and (
+            ($global:Error.Count -ne $global:__TermonLastErrorCount) -or
+            (-not [object]::ReferenceEquals($global:Error[0], $global:__TermonLastErrorHead))
+        )
+        $ec = if ($origSuccess -and -not $hadNewError) {
+            0
+        } elseif (-not $hadNewError -and $null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            $LASTEXITCODE
+        } else {
+            1
+        }
         $e = [char]27
         $a = [char]7
         $out = ""
@@ -248,6 +262,8 @@ if (-not (Get-Variable -Name __TermonHooked -Scope Global -ErrorAction SilentlyC
             $out += "${e}]133;D;${ec}${a}"
             $global:__TermonHasRanCommand = $false
         }
+        $global:__TermonLastErrorCount = $global:Error.Count
+        $global:__TermonLastErrorHead = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
         $providerPath = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         if ($providerPath) {
             $uriPath = $providerPath.Replace('\', '/')

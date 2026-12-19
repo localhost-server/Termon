@@ -103,22 +103,33 @@ export function saveCommandLogOpen(open: boolean): void {
 
 export function shortenCwd(cwd: string, homeDir?: string | null): string {
   if (!cwd) return "";
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(cwd);
+  // Strip trailing separators on non-root paths (`/` or `C:\` / `C:/`).
+  const stripped =
+    cwd === "/" || /^[A-Za-z]:[\\/]$/.test(cwd) ? cwd : cwd.replace(/[\\/]+$/, "");
+
   if (homeDir && homeDir.length > 0) {
     const normalizedHome = homeDir.replace(/[\\/]+$/, "");
-    if (cwd === normalizedHome) return "~";
-    if (cwd.startsWith(`${normalizedHome}/`) || cwd.startsWith(`${normalizedHome}\\`)) {
-      return `~${cwd.slice(normalizedHome.length)}`;
+    const cmpCwd = isWinDrive ? stripped.replace(/\//g, "\\").toLowerCase() : stripped;
+    const cmpHome = isWinDrive
+      ? normalizedHome.replace(/\//g, "\\").toLowerCase()
+      : normalizedHome;
+    if (cmpCwd === cmpHome) return "~";
+    if (cmpCwd.startsWith(`${cmpHome}\\`) || cmpCwd.startsWith(`${cmpHome}/`)) {
+      const rest = stripped.slice(normalizedHome.length);
+      return `~${isWinDrive ? rest.replace(/\//g, "\\") : rest}`;
     }
   }
-  const posixMatch = /^\/(?:home|Users)\/[^/]+(?=\/|$)/.exec(cwd);
+  const posixMatch = /^\/(?:home|Users)\/[^/]+(?=\/|$)/.exec(stripped);
   if (posixMatch) {
-    return `~${cwd.slice(posixMatch[0].length)}`;
+    return `~${stripped.slice(posixMatch[0].length)}`;
   }
-  const winMatch = /^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/.exec(cwd);
+  const winMatch = /^[A-Za-z]:[\\/]Users[\\/][^\\/]+(?=[\\/]|$)/.exec(stripped);
   if (winMatch) {
-    return `~${cwd.slice(winMatch[0].length)}`;
+    const rest = stripped.slice(winMatch[0].length).replace(/\//g, "\\");
+    return `~${rest}`;
   }
-  return cwd;
+  return isWinDrive ? stripped.replace(/\//g, "\\") : stripped;
 }
 
 export function stripAnsi(text: string): string {

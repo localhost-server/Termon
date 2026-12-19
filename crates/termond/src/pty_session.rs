@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use termon_core::capture::{
     compress_bytes, is_ignored_command, CapturedOutput, CommandOutputBuffer,
 };
+use termon_core::db::{normalize_stored_path, paths_equivalent};
 use termon_core::osc::{OscEvent, OscParser};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -576,7 +577,7 @@ impl PtyStreamTracker {
             osc_parser: OscParser::with_security(expected_nonce, expected_host),
             split_state: SplitState::Normal,
             phase: PromptPhase::Idle,
-            cwd: initial_cwd,
+            cwd: normalize_stored_path(&initial_cwd),
             title,
             alt_screen: false,
             output_capture_cap_bytes,
@@ -936,9 +937,9 @@ impl PtyStreamTracker {
             if let Ok(text) = std::str::from_utf8(payload) {
                 if let Some((code, title)) = text.split_once(';') {
                     if matches!(code, "0" | "2") {
-                        let trimmed = title.trim();
-                        if !trimmed.is_empty() && trimmed != self.title {
-                            self.title = trimmed.to_string();
+                        let normalized = normalize_osc_title(title);
+                        if !normalized.is_empty() && normalized != self.title {
+                            self.title = normalized;
                             events.push(PaneSemanticEvent::TitleChanged(self.title.clone()));
                         }
                     }
@@ -983,11 +984,12 @@ impl PtyStreamTracker {
     fn apply_osc_event(&mut self, ev: OscEvent, events: &mut Vec<PaneSemanticEvent>) {
         match ev {
             OscEvent::CwdChanged(new_cwd) => {
-                if !new_cwd.is_empty() {
-                    let changed = self.cwd != new_cwd;
-                    self.cwd = new_cwd.clone();
+                let normalized = normalize_stored_path(&new_cwd);
+                if !normalized.is_empty() {
+                    let changed = !paths_equivalent(&self.cwd, &normalized);
+                    self.cwd = normalized.clone();
                     if changed {
-                        events.push(PaneSemanticEvent::CwdChanged(new_cwd));
+                        events.push(PaneSemanticEvent::CwdChanged(normalized));
                     }
                 }
             }
@@ -1270,6 +1272,28 @@ fn clean_command_echo(raw: &[u8]) -> String {
     without_leading_newlines
         .trim_end_matches(['\n', '\r'])
         .to_string()
+}
+
+/// Normalize noisy Windows ConPTY default titles (such as
+/// `C:\windows\System32\WindowsPowerShell\v1.0\powershell.exe`) into concise shell names while
+/// leaving custom titles untouched.
+fn normalize_osc_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let looks_like_windows_exe = bytes.len() > 6
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if looks_like_windows_exe {
+        let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        if base.eq_ignore_ascii_case("powershell.exe") || base.eq_ignore_ascii_case("pwsh.exe") {
+            return "PowerShell".to_string();
+        }
+        if base.eq_ignore_ascii_case("cmd.exe") {
+            return "Command Prompt".to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 #[cfg(test)]
@@ -1581,5 +1605,38 @@ mod tests {
         assert_eq!(no_dsr.process(&banner), (banner, false));
         assert!(!no_dsr.is_pending());
         assert_eq!(no_dsr.process(b"\x1b[6n"), (b"\x1b[6n".to_vec(), false));
+    }
+
+    #[test]
+    fn tracker_deduplicates_equivalent_windows_cwds_and_normalizes_shell_titles() {
+        let mut tracker = PtyStreamTracker::new(
+            r"C:\Users\Alice\OneDrive\Desktop\Test\".into(),
+            "shell".into(),
+            65_536,
+        );
+        assert_eq!(tracker.cwd(), r"C:\Users\Alice\OneDrive\Desktop\Test");
+
+        // PowerShell OSC 7 emits forward slashes without trailing slash — must NOT emit duplicate CwdChanged.
+        let evs = tracker.feed_output(
+            b"\x1b]7;file:///C:/Users/Alice/OneDrive/Desktop/Test\x07\x1b]0;C:\\windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\x07",
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, PaneSemanticEvent::CwdChanged(_))),
+            "equivalent Windows CWD with different slashes must not fire CwdChanged: {evs:?}"
+        );
+        assert!(
+            evs.contains(&PaneSemanticEvent::TitleChanged("PowerShell".to_string())),
+            "raw Windows PowerShell exe path title should normalize to PowerShell: {evs:?}"
+        );
+
+        // Moving to a genuinely different Windows directory DOES emit normalized CwdChanged.
+        let evs2 = tracker.feed_output(b"\x1b]7;file:///c:/Users/Alice/Projects/\x07");
+        assert!(
+            evs2.contains(&PaneSemanticEvent::CwdChanged(
+                r"C:\Users\Alice\Projects".to_string()
+            )),
+            "expected normalized Windows CwdChanged, got {evs2:?}"
+        );
     }
 }

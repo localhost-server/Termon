@@ -9,6 +9,7 @@ import {
   CommandLogSidebar,
   loadCommandLogOpen,
   loadCommandLogWidth,
+  shortenCwd,
   stripAnsi,
   type CommandLogItem,
 } from "../CommandLogSidebar";
@@ -734,5 +735,19 @@ describe("ContextMenu", () => {
     fireEvent.keyDown(textarea, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onTextareaKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("shortenCwd normalizes Windows forward/backslash user paths and strips trailing separators", () => {
+    expect(shortenCwd("C:\\Users\\Alice\\OneDrive\\Desktop\\Test\\")).toBe(
+      "~\\OneDrive\\Desktop\\Test",
+    );
+    expect(shortenCwd("C:/Users/Alice/OneDrive/Desktop/Test")).toBe(
+      "~\\OneDrive\\Desktop\\Test",
+    );
+    expect(shortenCwd("C:/Users/Alice/")).toBe("~");
+    expect(shortenCwd("C:\\Users\\Alice")).toBe("~");
+    expect(shortenCwd("C:\\")).toBe("C:\\");
+    expect(shortenCwd("/home/dev/projects/termon/")).toBe("~/projects/termon");
+    expect(shortenCwd("/")).toBe("/");
   });
 });
