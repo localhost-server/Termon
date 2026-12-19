@@ -1224,7 +1224,7 @@ describe("App integration", () => {
       for (const listener of ipcMocks.listeners.ptyData) {
         listener({
           pane_id: "pane-split-early",
-          data_b64: btoa("Welcome to fish\r\nkali@ZIONA ~> "),
+          data_b64: btoa("Welcome to fish\r\ndev@kali ~> "),
         });
       }
     });
@@ -1263,7 +1263,7 @@ describe("App integration", () => {
       const renderedText = mockTerminalState.writes
         .map((chunk) => (typeof chunk === "string" ? chunk : decoder.decode(chunk)))
         .join("");
-      expect(renderedText).toContain("Welcome to fish\r\nkali@ZIONA ~> ");
+      expect(renderedText).toContain("Welcome to fish\r\ndev@kali ~> ");
     });
   });
 
@@ -1569,7 +1569,7 @@ describe("App integration", () => {
       cwd: "/srv/adopted",
       title: "adopted",
       alt_screen: false,
-      scrollback_lines: ["previous command output", "kali@ZIONA /srv/adopted>"],
+      scrollback_lines: ["previous command output", "dev@kali /srv/adopted>"],
     }));
 
     render(<App />);
@@ -1611,7 +1611,7 @@ describe("App integration", () => {
       .map((chunk) => (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)))
       .join("");
     expect(written).toContain("previous command output");
-    expect(written).toContain("kali@ZIONA /srv/adopted>");
+    expect(written).toContain("dev@kali /srv/adopted>");
 
     // Detaching a session removes it locally WITHOUT calling closeSession (keeps shell alive!)
     ipcMocks.closeSession.mockClear();

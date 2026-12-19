@@ -472,13 +472,13 @@ async fn windows_shell_exit_command_emits_pane_exited_and_closes_session() {
         .await;
     assert_eq!(exit_code, Some(0));
 
-    let live_sessions = match client.request(ClientRequest::ListSessions).await {
-        DaemonResponse::SessionList { sessions } => sessions,
-        other => panic!("expected SessionList, got {other:?}"),
+    let live_sessions = match client.request(ClientRequest::ListActiveSessions).await {
+        DaemonResponse::ActiveSessions { sessions } => sessions,
+        other => panic!("expected ActiveSessions, got {other:?}"),
     };
     assert!(
         live_sessions.iter().all(|s| s.session.id != session_id),
-        "exited Windows session must no longer appear in ListSessions: {live_sessions:?}"
+        "exited Windows session must no longer appear in ListActiveSessions: {live_sessions:?}"
     );
 
     drop(client);

@@ -578,17 +578,17 @@ describe("TabBar, SplitContainer, and ConfirmCloseModal", () => {
 
   it("trimTrailingEmptyPrompt strips trailing unexecuted prompt and invisible Fish setup prefixes", () => {
     const withOutput =
-      "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml\r\n\x1b]133;D;0\x07\x1b]7;file://ZIONA/home/kali\x07\x1b[30m\x1b(B\x1b[m\r\x1b]133;A\x07$ \x1b]133;B\x07(base)";
+      "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml\r\n\x1b]133;D;0\x07\x1b]7;file://kali/home/dev\x07\x1b[30m\x1b(B\x1b[m\r\x1b]133;A\x07$ \x1b]133;B\x07(base)";
     expect(trimTrailingEmptyPrompt(withOutput)).toBe(
       "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml",
     );
 
     const onlyFishPrompt =
-      "\x1b[?2004h\x1b]7;file://ZIONA/home/kali\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r\x1b]133;A\x07kali@ZIONA ~> \x1b]133;B\x07(base)";
+      "\x1b[?2004h\x1b]7;file://kali/home/dev\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r\x1b]133;A\x07dev@kali ~> \x1b]133;B\x07(base)";
     expect(trimTrailingEmptyPrompt(onlyFishPrompt)).toBe("");
 
     const withFishProbe =
-      "\x1b]133;A\x07kali> \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml\r\n\x1b]133;D;0\x07\x1b[2m⏎\x1b(B\x1b[m      \r⏎ \r\x1b[K\x1b]7;file://ZIONA/home/kali\x07\x1b]133;A\x07kali> \x1b]133;B\x07(base)";
+      "\x1b]133;A\x07kali> \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml\r\n\x1b]133;D;0\x07\x1b[2m⏎\x1b(B\x1b[m      \r⏎ \r\x1b[K\x1b]7;file://kali/home/dev\x07\x1b]133;A\x07kali> \x1b]133;B\x07(base)";
     expect(trimTrailingEmptyPrompt(withFishProbe)).toBe(
       "\x1b]133;A\x07kali> \x1b]133;B\x07ls\r\n\x1b]133;C\x07Cargo.toml",
     );

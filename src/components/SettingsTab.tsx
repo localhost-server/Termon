@@ -603,9 +603,9 @@ export function SettingsTab({
                 }}
               >
                 <div className="settings-preview__line">
-                  <span style={{ color: resolvedTheme.palette.ansi16[10] }}>kali@ZIONA</span>
+                  <span style={{ color: resolvedTheme.palette.ansi16[10] }}>dev@kali</span>
                   <span> </span>
-                  <span style={{ color: resolvedTheme.palette.ansi16[12] }}>~/TerManager</span>
+                  <span style={{ color: resolvedTheme.palette.ansi16[12] }}>~/projects/termon</span>
                   <span> </span>
                   <span style={{ color: resolvedTheme.palette.ansi16[14] }}>(main)</span>
                   <span>&gt; </span>
@@ -618,9 +618,9 @@ export function SettingsTab({
                   <span style={{ color: resolvedTheme.palette.ansi16[13] }}>[optimized]</span>
                 </div>
                 <div className="settings-preview__line">
-                  <span style={{ color: resolvedTheme.palette.ansi16[10] }}>kali@ZIONA</span>
+                  <span style={{ color: resolvedTheme.palette.ansi16[10] }}>dev@kali</span>
                   <span> </span>
-                  <span style={{ color: resolvedTheme.palette.ansi16[12] }}>~/TerManager</span>
+                  <span style={{ color: resolvedTheme.palette.ansi16[12] }}>~/projects/termon</span>
                   <span>&gt; </span>
                   <span
                     className="settings-preview__cursor"

@@ -14,7 +14,7 @@ use termon_core::resume::{
 fn osc_parser_handles_chunk_splits_percent_encoded_paths_and_alt_screen() {
     let mut p = OscParser::new();
     // Split OSC 7 + OSC 133 across arbitrary chunk boundaries (Review Focus #1)
-    let stream = b"\x1b]7;file://ZIONA/home/kali/My%20Projects\x07\x1b]133;A\x07prompt$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b[?1049h\x1b[?1049l";
+    let stream = b"\x1b]7;file://kali/home/dev/My%20Projects\x07\x1b]133;A\x07prompt$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b[?1049h\x1b[?1049l";
     let mut events = Vec::new();
     for chunk in stream.chunks(5) {
         events.extend(p.feed(chunk));
@@ -22,7 +22,7 @@ fn osc_parser_handles_chunk_splits_percent_encoded_paths_and_alt_screen() {
     assert_eq!(
         events,
         vec![
-            OscEvent::CwdChanged("/home/kali/My Projects".into()),
+            OscEvent::CwdChanged("/home/dev/My Projects".into()),
             OscEvent::PromptStart,
             OscEvent::CommandStart,
             OscEvent::CommandExecuted,

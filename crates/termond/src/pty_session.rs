@@ -1324,7 +1324,7 @@ mod tests {
         // Simulate Fish redrawing its `(base)` right-prompt with `\x1b(B` charset resets during
         // command editing, followed by our `OSC 633;E;` preexec hook and output containing `\x1b(B`.
         let chunk = concat!(
-            "\x1b]133;A\x07kali@ZIONA ~> \x1b]133;B\x07",
+            "\x1b]133;A\x07dev@kali ~> \x1b]133;B\x07",
             "(base) \x1b(Bl(base) \x1b(Bls(base) \x1b(B\r\n",
             "\x1b]633;E;ls%20-la\x07\x1b]133;C\x07",
             "\x1b(B\x1b[m2026-01-07-ZAP-Report-\r\n",
@@ -1381,12 +1381,12 @@ mod tests {
         // Run 1: user runs `ls`, shell emits output and a fresh idle Fish prompt.
         let mut run1 = PtyStreamTracker::new("/home/kali".into(), "fish".into(), 65_536);
         let run1_stream = concat!(
-            "\x1b[?2004h\x1b]7;file://ZIONA/home/kali\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
-            "\x1b]133;A\x07kali@ZIONA ~> \x1b]133;B\x07ls\r\n",
+            "\x1b[?2004h\x1b]7;file://kali/home/dev\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
+            "\x1b]133;A\x07dev@kali ~> \x1b]133;B\x07ls\r\n",
             "\x1b]633;E;ls\x07\x1b]133;C\x07",
             "Cargo.toml  README.md\r\n",
-            "\x1b]133;D;0\x07\x1b]7;file://ZIONA/home/kali\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
-            "\x1b]133;A\x07kali@ZIONA ~> \x1b]133;B\x07(base)",
+            "\x1b]133;D;0\x07\x1b]7;file://kali/home/dev\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
+            "\x1b]133;A\x07dev@kali ~> \x1b]133;B\x07(base)",
         );
         run1.feed_output(run1_stream.as_bytes());
         let (_, snap1) = run1.compressed_scrollback().expect("compress run1");
@@ -1400,8 +1400,8 @@ mod tests {
         let mut run2 = PtyStreamTracker::new("/home/kali".into(), "fish".into(), 65_536);
         run2.seed_scrollback(&text1);
         let fresh_prompt = concat!(
-            "\x1b[?2004h\x1b]7;file://ZIONA/home/kali\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
-            "\x1b]133;A\x07kali@ZIONA ~> \x1b]133;B\x07(base)",
+            "\x1b[?2004h\x1b]7;file://kali/home/dev\x07\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
+            "\x1b]133;A\x07dev@kali ~> \x1b]133;B\x07(base)",
         );
         let evs = run2.feed_output(fresh_prompt.as_bytes());
         assert!(
@@ -1441,7 +1441,7 @@ mod tests {
             "\x1b]133;A\x07kali> \x1b]133;B\x07ls\r\n",
             "\x1b]133;C\x07Cargo.toml\r\n",
             "\x1b]133;D;0\x07\x1b[2m⏎\x1b(B\x1b[m        \r⏎ \r\x1b[K",
-            "\x1b]7;file://ZIONA/home/kali\x07\x1b[?2004h\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m",
+            "\x1b]7;file://kali/home/dev\x07\x1b[?2004h\x1b]0;fish /home/kali\x07\x1b[30m\x1b(B\x1b[m",
             "\x1b]133;A\x07kali> \x1b]133;B\x07(base)",
         );
         assert_eq!(
@@ -1473,7 +1473,7 @@ mod tests {
             "\x1b]133;A\x07kali> \x1b]133;B\x07clear\r\n",
             "\x1b]633;E;clear\x07\x1b]133;C\x07",
             "\x1b[H\x1b[2J\x1b[3J",
-            "\x1b]133;D;0\x07\x1b]7;file://ZIONA/home/kali\x07\x1b[30m\x1b(B\x1b[m\r",
+            "\x1b]133;D;0\x07\x1b]7;file://kali/home/dev\x07\x1b[30m\x1b(B\x1b[m\r",
             "\x1b]133;A\x07kali> \x1b]133;B\x07(base)",
         );
         tracker.feed_output(clear_stream.as_bytes());
