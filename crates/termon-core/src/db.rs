@@ -2207,9 +2207,25 @@ fn clear_history_since_ts_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<()> {
 /// - Windows UNC paths (`\\server\share\dir\`) unify separators to `\` and strip trailing `\`.
 /// - POSIX paths (`/home/dev/proj/`) strip trailing `/` (preserving `/`).
 pub fn normalize_stored_path(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+
+    // Strip Windows extended-length verbatim prefixes produced by `std::fs::canonicalize`
+    // (`\\?\C:\...` -> `C:\...`, `\\?\UNC\server\share` -> `\\server\share`).
+    let unc_stripped;
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        unc_stripped = format!(r"\\{rest}");
+        trimmed = &unc_stripped;
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() >= 2 && rest_bytes[0].is_ascii_alphabetic() && rest_bytes[1] == b':' {
+            trimmed = rest;
+        }
     }
 
     let bytes = trimmed.as_bytes();

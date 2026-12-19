@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use termon_core::capture::{compress_bytes, decompress_bytes};
 use termon_core::config::{load_config, save_config, Config, SmartResumeRule};
 use termon_core::db::{
-    ClosedKind, ClosedStackEntry, CommandRecord, DbError, HistoryFilter, HistorySessionSummary,
-    HistoryStatusFilter, PaneRecord, PaneState, ScrollbackSnapshot, SessionEventType,
-    SessionInspection, SessionRecord, SessionState, Store,
+    normalize_stored_path, ClosedKind, ClosedStackEntry, CommandRecord, DbError, HistoryFilter,
+    HistorySessionSummary, HistoryStatusFilter, PaneRecord, PaneState, ScrollbackSnapshot,
+    SessionEventType, SessionInspection, SessionRecord, SessionState, Store,
 };
 use termon_core::layout::{
     active_pane_ids, reinsert_pane, remove_pane, resize_split, split_pane, LayoutNode,
@@ -4881,19 +4881,32 @@ fn filter_smart_resume_rules(rules: &[SmartResumeRule]) -> Vec<SmartResumeRule> 
         .collect()
 }
 
+fn canonicalize_existing_dir(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        // Resolve Windows 8.3 short paths (e.g. `RUNNER~1` -> `runneradmin`) to match
+        // PowerShell's `CurrentFileSystemLocation.ProviderPath` and avoid duplicate folder visits.
+        if let Ok(canon) = std::fs::canonicalize(raw) {
+            return normalize_stored_path(&canon.to_string_lossy());
+        }
+    }
+    normalize_stored_path(raw)
+}
+
 fn resolve_cwd_with_fallback(requested: Option<&str>) -> (String, Option<String>) {
     let fallback_home = dirs::home_dir()
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir)
         .to_string_lossy()
         .into_owned();
+    let fallback_home = canonicalize_existing_dir(&fallback_home);
 
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return (fallback_home, None);
     };
 
     if Path::new(raw).is_dir() {
-        (raw.to_string(), None)
+        (canonicalize_existing_dir(raw), None)
     } else {
         let notice =
             format!("Previous directory `{raw}` no longer exists; opened in `{fallback_home}`.");

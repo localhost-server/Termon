@@ -921,9 +921,18 @@ fn folder_visits_and_history_trail_deduplicate_windows_slashes_trailing_sep_and_
             1020,
         )
         .unwrap();
+    let v3_verbatim = store
+        .record_folder_visit(
+            "p-win",
+            "s-win",
+            r"\\?\C:\Users\Alice\OneDrive\Desktop\Test\",
+            1025,
+        )
+        .unwrap();
 
     assert_eq!(v1.id, v2.id);
     assert_eq!(v1.id, v3.id);
+    assert_eq!(v1.id, v3_verbatim.id);
     assert_eq!(v1.path, r"C:\Users\Alice\OneDrive\Desktop\Test");
 
     // Moving to a different folder records a second entry, normalized cleanly.
