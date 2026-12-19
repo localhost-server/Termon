@@ -213,6 +213,8 @@ jobs:
               --no-internet-enable \
               "${DMG_OUT}" \
               "${DMG_SRC}" || true
+            # create-dmg leaves temporary rw.<pid>.*.dmg files next to DMG_OUT if AppleScript fails on headless CI
+            rm -f release-artifacts/rw.*.dmg
           fi
           if [ ! -f "${DMG_OUT}" ]; then
             DMG_STAGE="dmg-stage"
