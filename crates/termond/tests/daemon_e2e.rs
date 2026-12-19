@@ -1829,3 +1829,185 @@ async fn undo_grace_timer_expiration_marks_pane_and_session_closed_and_kills_chi
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn multi_container_local_sessions_undo_grace_and_independent_relaunch() {
+    let daemon = TestDaemon::start("e2e-multi-container").await;
+    let mut client = TestClient::connect(&daemon.endpoint).await;
+
+    let mut cfg = match client.request(ClientRequest::GetConfig).await {
+        DaemonResponse::Config { config } => config,
+        other => panic!("expected Config, got {other:?}"),
+    };
+    cfg.undo_grace_secs = 1;
+    match client
+        .request(ClientRequest::UpdateConfig { config: cfg })
+        .await
+    {
+        DaemonResponse::Config { .. } => {}
+        other => panic!("expected Config, got {other:?}"),
+    }
+
+    // Create a local executable `docker` shim so we run TWO real parallel `docker exec` processes.
+    let bin_dir = daemon._dir.path().join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).expect("create fake-bin");
+    let fake_docker = bin_dir.join("docker");
+    std::fs::write(&fake_docker, "#!/bin/sh\nread _\n").expect("write fake docker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake docker");
+    }
+
+    // Tab 1: local container `web-api`
+    let (sess1_id, pane1_id) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for Tab 1, got {other:?}"),
+    };
+
+    // Tab 2: local container `postgres-db` (stays open the entire time!)
+    let (_sess2_id, pane2_id) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("/bin/bash".to_string()),
+            incognito: false,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated for Tab 2, got {other:?}"),
+    };
+
+    wait_for_prompt_ready(&client, &pane1_id).await;
+    wait_for_prompt_ready(&client, &pane2_id).await;
+
+    let bin_str = bin_dir.to_string_lossy().into_owned();
+    client
+        .send_pty(
+            &pane1_id,
+            format!("export PATH=\"{bin_str}:$PATH\"\ndocker exec -it web-api bash\n").as_bytes(),
+        )
+        .await;
+    client
+        .send_pty(
+            &pane2_id,
+            format!("export PATH=\"{bin_str}:$PATH\"\ndocker exec -it postgres-db sh\n").as_bytes(),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // Phase 1: Close Tab 1 -> enters Undo Grace -> UndoClose snaps the EXACT live process back!
+    match client
+        .request(ClientRequest::CloseSession {
+            session_id: sess1_id.clone(),
+            force: false,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(_),
+            ..
+        } => {}
+        other => panic!("expected CloseInitiated with undo_grace, got {other:?}"),
+    }
+
+    match client
+        .request(ClientRequest::UndoClose { stack_id: None })
+        .await
+    {
+        DaemonResponse::UndoRestored {
+            sessions,
+            reattached_pane_ids,
+            ..
+        } => {
+            assert_eq!(sessions.len(), 1);
+            assert!(
+                sessions[0].panes[0].reattached_live,
+                "Tab 1 docker shell should reattach live inside Undo Grace"
+            );
+            assert!(reattached_pane_ids.contains(&pane1_id));
+        }
+        other => panic!("expected UndoRestored live reattach, got {other:?}"),
+    }
+
+    // Phase 2: Close Tab 1 again and let Undo Grace expire while Tab 2 is STILL running `docker`.
+    match client
+        .request(ClientRequest::CloseSession {
+            session_id: sess1_id.clone(),
+            force: false,
+        })
+        .await
+    {
+        DaemonResponse::CloseInitiated {
+            undo_grace: Some(_),
+            ..
+        } => {}
+        other => panic!("expected second CloseInitiated with undo_grace, got {other:?}"),
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for UndoGraceExpired");
+        match tokio::time::timeout(rem, client.events_rx.recv()).await {
+            Ok(Some(DaemonEvent::UndoGraceExpired {
+                session_id: ev_sid,
+                pane_id: ev_pid,
+                ..
+            })) if ev_sid == sess1_id && ev_pid == pane1_id => break,
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected event waiting for UndoGraceExpired: {other:?}"),
+        }
+    }
+
+    // Reopen Tab 1 from History while Tab 2's `docker` process is STILL running!
+    // Must suggest ResumeKind::Relaunch with `docker exec -it web-api bash` (NOT AlreadyRunning).
+    match client
+        .request(ClientRequest::RestoreSession {
+            session_id: sess1_id.clone(),
+            cwd_override: None,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+    {
+        DaemonResponse::SessionsRestored { sessions } => {
+            assert_eq!(sessions.len(), 1);
+            let resume = sessions[0].panes[0]
+                .smart_resume
+                .as_ref()
+                .expect("expected smart_resume for closed docker session");
+            assert_eq!(
+                resume.kind,
+                termon_core::resume::ResumeKind::Relaunch,
+                "Tab 1 must offer Relaunch even while Tab 2 is running another docker container"
+            );
+            assert!(
+                resume.suggested_command.contains("docker")
+                    && resume.suggested_command.contains("web-api"),
+                "expected exact container resume command, got: {}",
+                resume.suggested_command
+            );
+        }
+        other => panic!("expected SessionsRestored for Tab 1, got {other:?}"),
+    }
+
+    drop(client);
+    daemon.stop().await;
+}

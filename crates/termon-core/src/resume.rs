@@ -530,6 +530,11 @@ pub fn suggest_resume_for_shell(
             | "amp"
             | "kiro"
             | "cline"
+            | "docker"
+            | "podman"
+            | "tmux"
+            | "screen"
+            | "wsl"
     );
     let kind = if already_running && !is_multi_instance_cli {
         ResumeKind::AlreadyRunning

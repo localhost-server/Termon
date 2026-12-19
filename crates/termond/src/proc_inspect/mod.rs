@@ -191,6 +191,56 @@ pub(crate) fn resolve_fg_command_and_argv(
     argv: Vec<String>,
     fallback_name: &str,
 ) -> (Option<String>, Vec<String>) {
+    // Unwrap script interpreters (e.g. `node /usr/local/bin/codex ...`, `python3 /usr/bin/aider`,
+    // or `#!/bin/sh` CLI shims) so Smart Resume sees the actual CLI command instead of `node`/`sh`.
+    if argv.len() >= 2 {
+        let interp = normalize_command_name(&argv[0]).to_ascii_lowercase();
+        let is_interpreter = matches!(
+            interp.as_str(),
+            "sh" | "bash"
+                | "dash"
+                | "zsh"
+                | "node"
+                | "nodejs"
+                | "bun"
+                | "deno"
+                | "python"
+                | "python3"
+        );
+        if is_interpreter && !argv[1].starts_with('-') {
+            let script_name = normalize_command_name(&argv[1]);
+            let fallback_norm = normalize_command_name(fallback_name);
+            let script_lower = script_name.to_ascii_lowercase();
+            let is_known_cli = matches!(
+                script_lower.as_str(),
+                "claude"
+                    | "agy"
+                    | "codex"
+                    | "gemini"
+                    | "opencode"
+                    | "aider"
+                    | "goose"
+                    | "amp"
+                    | "kiro"
+                    | "cline"
+                    | "docker"
+                    | "podman"
+                    | "tmux"
+                    | "screen"
+            );
+            if !script_name.is_empty()
+                && (is_known_cli
+                    || (!fallback_norm.is_empty()
+                        && script_name.eq_ignore_ascii_case(&fallback_norm)))
+            {
+                let mut unwrapped = Vec::with_capacity(argv.len() - 1);
+                unwrapped.push(script_name.clone());
+                unwrapped.extend_from_slice(&argv[2..]);
+                return (Some(script_name), unwrapped);
+            }
+        }
+    }
+
     let cmd = argv
         .first()
         .map(|s| normalize_command_name(s))

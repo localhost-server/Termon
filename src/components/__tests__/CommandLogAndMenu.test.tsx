@@ -524,6 +524,27 @@ describe("CommandLogSidebar", () => {
     const expectedMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const expectedPrefix = `${expectedMonths[yesterday.getMonth()]} ${yesterday.getDate()}, 11:41`;
     expect(screen.getByText(expectedPrefix)).toBeTruthy();
+
+    // Stopped rows without an exit code (e.g. healed legacy rows) never show misleading durations
+    const legacyEnded = yesterday.getTime() + 200 * 3600 * 1000;
+    const { rerender } = render(
+      <CommandLogSidebar
+        open={true}
+        commands={[
+          makeCommand({
+            id: 201,
+            command_text: "agy --resume legacy",
+            started_at: yesterday.getTime(),
+            ended_at: legacyEnded,
+            exit_code: null,
+            was_fg_at_close: true,
+          }),
+        ]}
+        focusedPaneId="pane-1"
+      />,
+    );
+    expect(screen.queryByText(/200h/)).toBeNull();
+    void rerender;
   });
 
   it("strips VT100 charset resets (ESC ( B) and stray control bytes from commands and outputs", () => {

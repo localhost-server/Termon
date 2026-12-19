@@ -209,6 +209,65 @@ fn smart_resume_covers_codex_gemini_opencode_aider_goose_and_custom_future_ai_cl
 }
 
 #[test]
+fn smart_resume_treats_local_container_and_multiplexer_clis_as_multi_instance_without_ssh() {
+    for (cmd, argv, expected) in [
+        (
+            "docker",
+            vec![
+                "docker".into(),
+                "exec".into(),
+                "-it".into(),
+                "web-api".into(),
+                "bash".into(),
+            ],
+            "docker exec -it web-api bash",
+        ),
+        (
+            "podman",
+            vec![
+                "podman".into(),
+                "exec".into(),
+                "-it".into(),
+                "db".into(),
+                "sh".into(),
+            ],
+            "podman exec -it db sh",
+        ),
+        (
+            "tmux",
+            vec!["tmux".into(), "attach".into(), "-t".into(), "dev".into()],
+            "tmux attach -t dev",
+        ),
+        (
+            "screen",
+            vec!["screen".into(), "-r".into(), "logs".into()],
+            "screen -r logs",
+        ),
+        (
+            "wsl.exe",
+            vec!["wsl.exe".into(), "-d".into(), "Ubuntu".into()],
+            "wsl.exe -d Ubuntu",
+        ),
+    ] {
+        let s = suggest_resume(cmd, &argv, true, &[]).expect("local multi-instance suggestion");
+        assert_eq!(s.suggested_command, expected);
+        assert_eq!(s.kind, ResumeKind::Relaunch, "expected Relaunch for {cmd}");
+    }
+
+    // Network/password CLIs like ssh and kubectl are NOT assumed to be local multi-instance auto-relaunches.
+    let ssh = suggest_resume("ssh", &["ssh".into(), "prod".into()], true, &[]).unwrap();
+    assert_eq!(ssh.kind, ResumeKind::AlreadyRunning);
+    let kubectl = suggest_resume(
+        "kubectl",
+        &["kubectl".into(), "exec".into(), "-it".into(), "pod".into()],
+        true,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(kubectl.kind, ResumeKind::AlreadyRunning);
+}
+
+#[test]
 fn non_ascii_utf8_inputs_do_not_panic_in_osc7_or_resume() {
     let mut p = OscParser::new();
     // Byte index 7 inside "éééé" (2 bytes per char) must not panic, and valid UTF-8 OSC 7 works.

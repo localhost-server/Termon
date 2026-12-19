@@ -558,7 +558,10 @@ export function CommandLogSidebar({
             {filteredCommands.map(({ command, shortCwd, isPrevious, isLatestInPane }, index) => {
               const isExpanded = expandedIds.has(command.id);
               const status = getCommandStatus(command, !isPrevious && isLatestInPane);
-              const duration = formatDuration(command.started_at, command.ended_at);
+              const duration =
+                command.exit_code !== null
+                  ? formatDuration(command.started_at, command.ended_at)
+                  : null;
               const timeText = formatTime(command.started_at);
               const metaTime = duration
                 ? `${timeText} · ${duration}`

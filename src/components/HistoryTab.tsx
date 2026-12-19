@@ -1578,7 +1578,10 @@ export function HistoryTab({
                           openPaneIds.has(cmd.pane_id) &&
                           latestCommandIdByPane.get(cmd.pane_id) === cmd.id;
                         const status = getCommandStatusBadge(cmd, canBeRunning);
-                        const duration = formatDuration(cmd.started_at, cmd.ended_at);
+                        const duration =
+                          cmd.exit_code !== null
+                            ? formatDuration(cmd.started_at, cmd.ended_at)
+                            : null;
                         const timeMeta = duration
                           ? `${formatClock(cmd.started_at)} · ${duration}`
                           : formatClock(cmd.started_at);

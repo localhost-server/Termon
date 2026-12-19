@@ -1166,18 +1166,8 @@ impl Store {
              WHERE state = 'undo_grace'",
             params![closed_at],
         )?;
-        // Heal any stale unfinished commands belonging to already-closed panes.
-        tx.execute(
-            "UPDATE commands
-             SET ended_at = MAX(
-                 started_at,
-                 COALESCE((SELECT closed_at FROM panes WHERE panes.id = commands.pane_id), ?1)
-             )
-             WHERE ended_at IS NULL
-               AND pane_id IN (SELECT id FROM panes WHERE state = 'closed')",
-            params![closed_at],
-        )?;
-        // Heal any superseded unfinished commands where a newer command already started in the same pane.
+        // First heal superseded unfinished commands using the next command's start time on the
+        // same pane (so legacy rows don't get stamped with today's startup timestamp).
         tx.execute(
             "UPDATE commands
              SET ended_at = MAX(
@@ -1195,6 +1185,17 @@ impl Store {
                           OR (c2.started_at = commands.started_at AND c2.id > commands.id))
                )",
             [],
+        )?;
+        // Then heal any remaining unfinished commands belonging to already-closed panes.
+        tx.execute(
+            "UPDATE commands
+             SET ended_at = MAX(
+                 started_at,
+                 COALESCE((SELECT closed_at FROM panes WHERE panes.id = commands.pane_id), ?1)
+             )
+             WHERE ended_at IS NULL
+               AND pane_id IN (SELECT id FROM panes WHERE state = 'closed')",
+            params![closed_at],
         )?;
         tx.commit()?;
         Ok(())
