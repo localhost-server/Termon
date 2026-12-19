@@ -9,7 +9,7 @@ use termon_core::protocol::{
     encode_client_message, encode_frame, try_decode_frame, ClientMessage, ClientRequest,
     DaemonEvent, DaemonMessage, DaemonResponse, Frame,
 };
-use termon_core::resume::ResumeKind;
+use termon_core::resume::{suggest_resume_for_shell, ResumeKind, ShellSyntax};
 use termond::server::{connect_ipc, DaemonServer, ShutdownHandle};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
@@ -481,6 +481,81 @@ async fn windows_shell_exit_command_emits_pane_exited_and_closes_session() {
         "exited Windows session must no longer appear in ListActiveSessions: {live_sessions:?}"
     );
 
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn windows_powershell_smart_resume_executes_quoted_executable_path_with_spaces() {
+    let daemon = WinTestDaemon::start("win-e2e-ps-resume").await;
+    let mut client = WinTestClient::connect(&daemon.endpoint).await;
+
+    // Create a real runnable script inside a directory containing spaces to mimic
+    // `C:\Users\First Last\AppData\Local\agy\bin\agy.exe`.
+    let spaced_dir = daemon._dir.path().join("Dir With Spaces");
+    std::fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+    let probe_cmd = spaced_dir.join("agy_probe.cmd");
+    std::fs::write(&probe_cmd, "@echo off\r\necho PS_RESUME_OK:%*\r\n").expect("write probe cmd");
+
+    let probe_path = probe_cmd.to_string_lossy().into_owned();
+    let suggestion = suggest_resume_for_shell(
+        "agy_probe",
+        &[
+            probe_path,
+            "--resume".to_string(),
+            "11111111-2222-3333-4444-555555555555".to_string(),
+        ],
+        false,
+        &[],
+        ShellSyntax::PowerShell,
+    )
+    .expect("expected PowerShell resume suggestion");
+
+    assert!(
+        suggestion.suggested_command.starts_with("& '"),
+        "PowerShell quoted executable must start with `& '`, got: {}",
+        suggestion.suggested_command
+    );
+
+    let (_session_id, pane_id) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("powershell.exe".to_string()),
+            incognito: false,
+            cols: 140,
+            rows: 30,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client
+        .wait_for_pty_contains(&pane_id, "> ", Duration::from_secs(25))
+        .await;
+
+    // Feed the generated PowerShell Smart Resume command verbatim into live PowerShell ConPTY.
+    let wire_cmd = format!("{}\r", suggestion.suggested_command);
+    client.send_pty(&pane_id, wire_cmd.as_bytes()).await;
+
+    client
+        .wait_for_pty_contains(
+            &pane_id,
+            "PS_RESUME_OK:--resume 11111111-2222-3333-4444-555555555555",
+            Duration::from_secs(15),
+        )
+        .await;
+
+    let output = client.collect_pty_text(&pane_id).await;
+    assert!(
+        !output.contains("ParserError"),
+        "PowerShell Smart Resume must execute cleanly without ParserError:\n{output}"
+    );
+
+    client.send_pty(&pane_id, b"exit\r").await;
     drop(client);
     daemon.stop().await;
 }

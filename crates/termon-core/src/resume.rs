@@ -459,7 +459,32 @@ fn find_agy_binary() -> Option<PathBuf> {
     None
 }
 
-/// Suggest a 1-click Smart Resume action for `cmd` and its original `argv`.
+/// Target shell quoting syntax used when formatting Smart Resume command lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellSyntax {
+    #[default]
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl ShellSyntax {
+    /// Infer shell quoting syntax from an executable name or path (e.g. `powershell.exe`,
+    /// `pwsh.exe`, `cmd.exe`, `/usr/bin/fish`).
+    pub fn from_shell_path(shell: &str) -> Self {
+        let base = command_basename(shell.trim());
+        let name = strip_exe_suffix(base);
+        if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh") {
+            Self::PowerShell
+        } else if name.eq_ignore_ascii_case("cmd") {
+            Self::Cmd
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// Suggest a 1-click Smart Resume action for `cmd` and its original `argv` using POSIX quoting.
 ///
 /// Checks exact detected AI conversation IDs first, then `custom_rules`, then built-in adapters
 /// (`claude`, `agy`), and finally falls back to a generic process entry marked
@@ -469,6 +494,18 @@ pub fn suggest_resume(
     argv: &[String],
     already_running: bool,
     custom_rules: &[SmartResumeRule],
+) -> Option<ResumeSuggestion> {
+    suggest_resume_for_shell(cmd, argv, already_running, custom_rules, ShellSyntax::Posix)
+}
+
+/// Suggest a 1-click Smart Resume action formatted for `shell_syntax` (`Posix`, `PowerShell`, or
+/// `Cmd`).
+pub fn suggest_resume_for_shell(
+    cmd: &str,
+    argv: &[String],
+    already_running: bool,
+    custom_rules: &[SmartResumeRule],
+    shell_syntax: ShellSyntax,
 ) -> Option<ResumeSuggestion> {
     let raw_cmd = match cmd.trim() {
         "" => argv.first().map(|s| s.trim()).unwrap_or(""),
@@ -488,12 +525,12 @@ pub fn suggest_resume(
     };
 
     let preserved = if !argv.is_empty() {
-        format_argv(argv)?
+        format_argv_for_shell(argv, shell_syntax)?
     } else {
         if contains_control_char(raw_cmd) {
             return None;
         }
-        quote_arg_if_needed(raw_cmd)
+        format_argv_for_shell(&[raw_cmd.to_string()], shell_syntax)?
     };
 
     // Preserve explicit conversation/session IDs for `agy` and `claude` even over generic rules.
@@ -688,24 +725,57 @@ fn is_safe_unquoted_char(c: char) -> bool {
         || matches!(c, '_' | '.' | '/' | ':' | '@' | '%' | '+' | '=' | ',' | '-')
 }
 
-fn format_argv(argv: &[String]) -> Option<String> {
-    if argv.iter().any(|arg| contains_control_char(arg)) {
-        return None;
-    }
-    Some(
-        argv.iter()
-            .map(|arg| quote_arg_if_needed(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+fn is_safe_powershell_unquoted_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '=' | '-')
 }
 
-fn quote_arg_if_needed(arg: &str) -> String {
-    if !arg.is_empty() && arg.chars().all(is_safe_unquoted_char) {
-        return arg.to_string();
+fn is_safe_cmd_unquoted_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | ':' | '=' | '-')
+}
+
+fn format_argv_for_shell(argv: &[String], shell_syntax: ShellSyntax) -> Option<String> {
+    if argv.is_empty() || argv.iter().any(|arg| contains_control_char(arg)) {
+        return None;
     }
-    let escaped = arg.replace('\'', "'\\''");
-    format!("'{escaped}'")
+    let quoted: Vec<String> = argv
+        .iter()
+        .map(|arg| quote_arg_for_shell(arg, shell_syntax))
+        .collect();
+    let joined = quoted.join(" ");
+    // In PowerShell, a statement beginning with a quoted string is parsed in expression mode
+    // instead of command mode; prefix with `& ` whenever the executable itself is quoted.
+    if shell_syntax == ShellSyntax::PowerShell && quoted[0].starts_with('\'') {
+        Some(format!("& {joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn quote_arg_for_shell(arg: &str, shell_syntax: ShellSyntax) -> String {
+    match shell_syntax {
+        ShellSyntax::Posix => {
+            if !arg.is_empty() && arg.chars().all(is_safe_unquoted_char) {
+                return arg.to_string();
+            }
+            let escaped = arg.replace('\'', "'\\''");
+            format!("'{escaped}'")
+        }
+        ShellSyntax::PowerShell => {
+            if !arg.is_empty() && arg.chars().all(is_safe_powershell_unquoted_char) {
+                return arg.to_string();
+            }
+            // PowerShell single-quoted strings are fully literal; embedded `'` escapes as `''`.
+            let escaped = arg.replace('\'', "''");
+            format!("'{escaped}'")
+        }
+        ShellSyntax::Cmd => {
+            if !arg.is_empty() && arg.chars().all(is_safe_cmd_unquoted_char) {
+                return arg.to_string();
+            }
+            let escaped = arg.replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        }
+    }
 }
 
 /// Extract the foreground command name and `argv` from a recorded shell command line such as
@@ -733,7 +803,7 @@ pub fn extract_fg_cmd_argv_from_shell_line(cmd_text: &str) -> Option<(String, Ve
             idx += 1;
             continue;
         }
-        if matches!(tok, "exec" | "command" | "builtin" | "nohup") {
+        if matches!(tok, "exec" | "command" | "builtin" | "nohup" | "&") {
             idx += 1;
             continue;
         }

@@ -5,9 +5,10 @@ use termon_core::config::SmartResumeRule;
 use termon_core::osc::{OscEvent, OscParser};
 use termon_core::resume::{
     delete_claude_session_in_dir, detect_agy_conversation_id_from_db,
-    detect_claude_session_id_in_dir, extract_linked_ai_conversation,
-    list_agy_conversation_ids_from_db, list_claude_session_ids_in_dir, suggest_resume,
-    LinkedAiConversation, ResumeKind,
+    detect_claude_session_id_in_dir, extract_fg_cmd_argv_from_shell_line,
+    extract_linked_ai_conversation, list_agy_conversation_ids_from_db,
+    list_claude_session_ids_in_dir, suggest_resume, suggest_resume_for_shell, LinkedAiConversation,
+    ResumeKind, ShellSyntax,
 };
 
 #[test]
@@ -386,4 +387,107 @@ fn osc_parser_security_enforces_633e_nonce_and_osc7_local_host() {
             OscEvent::CwdChanged("/opt".to_string()),
         ]
     );
+}
+
+#[test]
+fn smart_resume_shell_aware_quoting_handles_powershell_cmd_and_posix() {
+    // 1. ShellSyntax::from_shell_path detection across OSes
+    assert_eq!(
+        ShellSyntax::from_shell_path("powershell.exe"),
+        ShellSyntax::PowerShell
+    );
+    assert_eq!(
+        ShellSyntax::from_shell_path(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        ShellSyntax::PowerShell
+    );
+    assert_eq!(ShellSyntax::from_shell_path("cmd.exe"), ShellSyntax::Cmd);
+    assert_eq!(
+        ShellSyntax::from_shell_path("/usr/bin/fish"),
+        ShellSyntax::Posix
+    );
+
+    let win_agy_argv = vec![
+        r"C:\Users\First Last\AppData\Local\agy\bin\agy.exe".to_string(),
+        "--resume".to_string(),
+        "11111111-2222-3333-4444-555555555555".to_string(),
+    ];
+
+    // 2. PowerShell: quoted executable path MUST be prefixed with `& `
+    let ps_quoted =
+        suggest_resume_for_shell("agy", &win_agy_argv, false, &[], ShellSyntax::PowerShell)
+            .unwrap();
+    assert_eq!(ps_quoted.command, "agy");
+    assert_eq!(ps_quoted.kind, ResumeKind::Relaunch);
+    assert_eq!(
+        ps_quoted.suggested_command,
+        r"& 'C:\Users\First Last\AppData\Local\agy\bin\agy.exe' --resume 11111111-2222-3333-4444-555555555555"
+    );
+
+    // 3. PowerShell: embedded apostrophe escapes as `''` (not POSIX `'\''`)
+    let ps_apostrophe = suggest_resume_for_shell(
+        "agy",
+        &[
+            r"C:\Users\O'Connor\AppData\Local\agy\bin\agy.exe".to_string(),
+            "--resume".to_string(),
+            "abc-123".to_string(),
+        ],
+        false,
+        &[],
+        ShellSyntax::PowerShell,
+    )
+    .unwrap();
+    assert_eq!(
+        ps_apostrophe.suggested_command,
+        r"& 'C:\Users\O''Connor\AppData\Local\agy\bin\agy.exe' --resume abc-123"
+    );
+
+    // 4. PowerShell: bare unquoted executable does NOT add `& `
+    let ps_bare = suggest_resume_for_shell(
+        "agy",
+        &[
+            "agy".to_string(),
+            "--resume".to_string(),
+            "11111111-2222-3333-4444-555555555555".to_string(),
+        ],
+        false,
+        &[],
+        ShellSyntax::PowerShell,
+    )
+    .unwrap();
+    assert_eq!(
+        ps_bare.suggested_command,
+        "agy --resume 11111111-2222-3333-4444-555555555555"
+    );
+
+    // 5. cmd.exe: double-quotes paths with spaces without `& `
+    let cmd_quoted =
+        suggest_resume_for_shell("agy", &win_agy_argv, false, &[], ShellSyntax::Cmd).unwrap();
+    assert_eq!(
+        cmd_quoted.suggested_command,
+        r#""C:\Users\First Last\AppData\Local\agy\bin\agy.exe" --resume 11111111-2222-3333-4444-555555555555"#
+    );
+
+    // 6. POSIX: keeps single-quoting (`'\''`) and never adds `& `
+    let posix_quoted = suggest_resume_for_shell(
+        "agy",
+        &[
+            "/opt/my apps/O'Connor/agy".to_string(),
+            "--resume".to_string(),
+            "abc-123".to_string(),
+        ],
+        false,
+        &[],
+        ShellSyntax::Posix,
+    )
+    .unwrap();
+    assert_eq!(
+        posix_quoted.suggested_command,
+        r"'/opt/my apps/O'\''Connor/agy' --resume abc-123"
+    );
+
+    // 7. Re-extracting a recorded PowerShell `& '...'` line recovers `agy` cleanly
+    let (extracted_cmd, extracted_argv) =
+        extract_fg_cmd_argv_from_shell_line(&ps_quoted.suggested_command).unwrap();
+    assert_eq!(extracted_cmd, "agy");
+    assert_eq!(extracted_argv, win_agy_argv);
 }

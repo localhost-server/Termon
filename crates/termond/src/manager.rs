@@ -25,8 +25,8 @@ use termon_core::protocol::{
 };
 use termon_core::resume::{
     delete_linked_ai_conversation, enrich_resume_argv_for_cwd, extract_fg_cmd_argv_from_shell_line,
-    list_agy_conversation_ids_for_cwd, list_claude_session_ids_for_cwd, suggest_resume,
-    LinkedAiConversation,
+    list_agy_conversation_ids_for_cwd, list_claude_session_ids_for_cwd, suggest_resume_for_shell,
+    LinkedAiConversation, ShellSyntax,
 };
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
@@ -3444,7 +3444,13 @@ impl SessionManager {
             })
             .await
             .unwrap_or((false, raw_argv_fallback));
-            suggest_resume(&fg_cmd, &enriched_argv, already_running, &filtered_rules)
+            suggest_resume_for_shell(
+                &fg_cmd,
+                &enriched_argv,
+                already_running,
+                &filtered_rules,
+                ShellSyntax::from_shell_path(&shell),
+            )
         } else {
             None
         };
