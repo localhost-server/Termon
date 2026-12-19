@@ -25,8 +25,8 @@ Traditional terminals like **Konsole** or **GNOME Terminal** destroy running pro
 | **Exact Split-Pane Lineage & `Reopen Split`** — restores closed splits directly inside their original tab & folder | **Yes** | No | No | No |
 | **Browser-Style Cross-Window Tab Drag** — drag a live tab out to a new window or into another window with zero shell restart | **Yes (Live PTY)** | Partial / Limited | No | Partial |
 | **30s Scrollback Checkpoints & Crash Recovery** — restores tabs, folders & scrollback after crashes | **Yes** | No | No | Partial |
-| **Zero-Trace Anonymous Mode (`Ctrl+Shift+N`)** — disables SQLite + shell history (`HISTFILE=/dev/null`, `fish_private_mode=1`) | **Yes** | No | No | No |
-| **Smart AI Session Resume** — 1-click resume for `claude --continue` & `agy` | **Yes** | No | No | Proprietary AI |
+| **Zero-Trace Anonymous Mode (`Ctrl+Shift+N`)** — disables Termon SQLite, Undo Grace & shell history (`HISTFILE=/dev/null`, `fish_private_mode=1`); closing immediately ends the tab | **Yes** | No | No | No |
+| **Smart Session Resume** — 1-click multi-instance resume for AI CLIs (`agy`, `claude`, `codex`, `gemini`, `opencode`, `aider`, `goose`) + local `docker`/`podman`/`tmux`/`screen`/`wsl` | **Yes** | No | No | Proprietary AI |
 | **100% Offline, No Login, Zero Telemetry** | **Yes (~7 MB `.deb`)** | Yes | Yes | No (Account required) |
 
 ---
@@ -49,7 +49,7 @@ Switch instantly across 12 curated dark, medium, and light themes — including 
 ![Termon Theme Studio (1440p)](docs/media/termon-themes-1440p.png)
 
 ### Zero-Trace Anonymous Window (`Ctrl+Shift+N`)
-Isolated violet-accented windows with a right-aligned **Anonymous** badge: zero SQLite writes, `HISTFILE=/dev/null`, `fish_private_mode=1`, and `Ctrl+N` still opens a normal tracked window while `Ctrl+Shift+N` opens another Anonymous window.
+Isolated violet-accented windows with a right-aligned **Anonymous** badge: zero SQLite writes, zero scrollback checkpoints, zero Undo Grace (closing an Anonymous tab/window immediately closes the session and stops processes inside it — `Ctrl+Shift+T` is disabled), `HISTFILE=/dev/null`, and `fish_private_mode=1`. On close, Termon also cleans up linked anonymous `agy`/`claude` local chat records created during that tab *(note: other third-party tools like `codex`, `gemini`, `aider`, or running `docker` containers still manage their own external state independently)*. Pressing `Ctrl+N` still opens a normal tracked window while `Ctrl+Shift+N` opens another Anonymous window.
 
 ![Termon Anonymous Window (1440p)](docs/media/termon-anonymous-1440p.png)
 
@@ -92,10 +92,11 @@ Download **`termon-0.1.0-macos-arm64.dmg`** from [GitHub Releases](https://githu
 - **Browser-Grade Session Recovery:**
   - **Live Undo Grace Window:** Closing a pane with an active foreground process keeps it alive during the configurable grace period (`Closed "<cmd>" — [Undo] [Kill Now]`) so accidental closes reattach live with full scrollback intact.
   - **Window Batch Undo (`Ctrl+Shift+T`):** Closing a window with multiple tabs saves them as a group and restores all of them together.
-  - **Crash Recovery & Smart Resume:** Periodic 30-second zlib-compressed scrollback checkpoints let Termon offer `[Restore Previous Sessions (N)]` after an unexpected exit, plus 1-click Smart Resume suggestions (`claude --continue`, `agy`).
+  - **Crash Recovery & Smart Resume:** Periodic 30-second zlib-compressed scrollback checkpoints let Termon offer `[Restore Previous Sessions (N)]` after an unexpected exit, plus independent multi-instance Smart Resume suggestions for AI CLIs (`agy`, `claude`, `codex`, `gemini`, `opencode`, `aider`, `goose`, plus custom rules) and local containers/multiplexers (`docker`, `podman`, `wsl`, `screen -d -R`, `tmux new -A`).
+- **Smooth Inertial Scrolling & Editor-Style Word Editing:** Silky fractional-row wheel momentum with a smart cursor-move cushion brake (toggleable in *Settings → General & Shell*, automatically passes straight through in `vim`, `htop`, and AI TUIs), plus `Ctrl+Backspace` / `Ctrl+Delete` word deletion and `Ctrl+V` clipboard screenshot paste.
 - **Live Session History Explorer (`Ctrl+H`):** Search sessions, commands, outputs, and folder trails across all open windows in real time; filter by `Open` / `Closed` / `Failed` / Date; inspect full pane time-flow lineage; reopen exact closed splits or jump straight to active tabs.
 - **Command Log Sidebar (`Ctrl+Shift+L`):** Live chronological command log for the active pane with exit status badges, durations, folder breadcrumbs, expandable captured output, and click-to-jump scrollback.
-- **Anonymous / Incognito Windows (`Ctrl+Shift+N`):** Isolated dark-violet windows that persist zero SQLite history, zero scrollback, hide History & Recently Closed UI, and clean up linked anonymous AI CLI chats on close.
+- **Anonymous / Incognito Windows (`Ctrl+Shift+N`):** Isolated dark-violet windows that persist zero Termon SQLite history, zero scrollback, and zero Undo Grace (closing immediately ends the session and hides History & Recently Closed UI), plus automatic cleanup of linked anonymous `agy`/`claude` chats on close (external third-party CLIs/containers keep their own external state).
 - **Unified Settings & Theme Studio (`Ctrl+,`):** 12 built-in dark, medium, and light palettes, custom color pickers, live terminal preview, font size (`10px–28px`), real OS desktop window opacity (`0%–100%`), default shell & startup settings, 1-click **Set as Default Terminal**, **Shortcuts** reference, and **About** section.
 - **Hardened Local Security:** Strict Tauri CSP, minimal JS capabilities, per-pane `TERMON_NONCE`-authenticated `OSC 633;E` shell integration, local-hostname-checked `OSC 7`, strict `http://`/`https://` `Ctrl+Click` link opener, and `0600` rotating debug logs (`~/.local/state/termon/logs/`).
 
