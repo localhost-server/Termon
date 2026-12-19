@@ -67,7 +67,7 @@ pub enum PaneSemanticEvent {
 pub struct PtyHandle {
     pane_id: String,
     shell_pid: Option<u32>,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child_killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
 }
@@ -112,12 +112,42 @@ impl PtyHandle {
             .master
             .take_writer()
             .map_err(|err| PtyError::Pty(err.to_string()))?;
+        let master = Arc::new(Mutex::new(Some(pair.master)));
         let writer = Arc::new(Mutex::new(Some(writer)));
         #[cfg(windows)]
         let mut dsr_writer = Some(Arc::clone(&writer));
 
+        let short_id: String = pane_id.chars().take(12).collect();
+
+        // On Windows ConPTY, `conhost.exe` keeps the output pipe write-end open even after the
+        // shell exits (e.g. user runs `exit`) until `ClosePseudoConsole` runs on drop of `master`.
+        // Wait on the shell process in a dedicated OS-blocking thread and close `master` + `writer`
+        // outside the mutex so `pty-read` drains remaining output and immediately receives EOF.
+        #[cfg(windows)]
+        let exit_code_slot: Arc<Mutex<Option<i32>>> = {
+            let slot = Arc::new(Mutex::new(None));
+            let wait_slot = Arc::clone(&slot);
+            let wait_master = Arc::clone(&master);
+            let wait_writer = Arc::clone(&writer);
+            let wait_thread_name = format!("pty-wait-{short_id}");
+            std::thread::Builder::new()
+                .name(wait_thread_name)
+                .spawn(move || {
+                    let code = child.wait().ok().map(|status| status.exit_code() as i32);
+                    if let Ok(mut guard) = wait_slot.lock() {
+                        *guard = code;
+                    }
+                    let writer_to_drop = wait_writer.lock().ok().and_then(|mut g| g.take());
+                    let master_to_drop = wait_master.lock().ok().and_then(|mut g| g.take());
+                    drop(writer_to_drop);
+                    drop(master_to_drop);
+                })
+                .map_err(PtyError::Io)?;
+            slot
+        };
+
         let (tx, rx) = mpsc::channel(PTY_CHANNEL_CAPACITY);
-        let thread_name = format!("pty-read-{}", pane_id.chars().take(12).collect::<String>());
+        let thread_name = format!("pty-read-{short_id}");
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
@@ -159,12 +189,14 @@ impl PtyHandle {
                     }
                 }
                 #[cfg(windows)]
-                {
+                let exit_code = {
                     let leftover = startup_dsr.flush_carry();
                     if !leftover.is_empty() {
                         let _ = tx.blocking_send(PtyReadEvent::Data(leftover));
                     }
-                }
+                    exit_code_slot.lock().ok().and_then(|guard| *guard)
+                };
+                #[cfg(not(windows))]
                 let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
                 let _ = tx.blocking_send(PtyReadEvent::Eof(exit_code));
             })
@@ -173,7 +205,7 @@ impl PtyHandle {
         let handle = Arc::new(Self {
             pane_id,
             shell_pid,
-            master: Mutex::new(Some(pair.master)),
+            master,
             writer,
             child_killer: Mutex::new(Some(killer)),
         });
@@ -238,13 +270,13 @@ impl PtyHandle {
             let _ = terminate_session_jobs(pid);
         }
 
-        // Drop writer and master to close the controlling PTY fd (delivering EOF/SIGHUP).
-        if let Ok(mut guard) = self.writer.lock() {
-            let _ = guard.take();
-        }
-        if let Ok(mut guard) = self.master.lock() {
-            let _ = guard.take();
-        }
+        // Drop writer and master outside their mutexes to close the controlling PTY fd
+        // (delivering EOF/SIGHUP on Unix and running ClosePseudoConsole on Windows without
+        // holding locks while the reader thread drains remaining output).
+        let writer_to_drop = self.writer.lock().ok().and_then(|mut guard| guard.take());
+        let master_to_drop = self.master.lock().ok().and_then(|mut guard| guard.take());
+        drop(writer_to_drop);
+        drop(master_to_drop);
 
         // Terminate the shell process itself if it survived PTY close.
         #[cfg(unix)]

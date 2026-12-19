@@ -40,7 +40,7 @@ struct WinTestClient {
     stream: Arc<interprocess::local_socket::tokio::Stream>,
     next_request_id: u64,
     responses_rx: mpsc::UnboundedReceiver<(u64, DaemonResponse)>,
-    _events_rx: mpsc::UnboundedReceiver<DaemonEvent>,
+    events_rx: mpsc::UnboundedReceiver<DaemonEvent>,
     pty_output: PtyOutputLog,
     reader_task: tokio::task::JoinHandle<()>,
 }
@@ -96,7 +96,7 @@ impl WinTestClient {
             stream,
             next_request_id: 1,
             responses_rx,
-            _events_rx: events_rx,
+            events_rx,
             pty_output,
             reader_task,
         }
@@ -164,6 +164,36 @@ impl WinTestClient {
                 "timed out waiting for `{needle}` in Windows ConPTY output for `{pane_id}`; got:\n{text}"
             );
             tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    async fn wait_for_pane_exited(
+        &mut self,
+        target_session_id: &str,
+        target_pane_id: &str,
+        timeout: Duration,
+    ) -> Option<i32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for PaneExited on `{target_pane_id}`"
+            );
+            let ev = tokio::time::timeout(remaining, self.events_rx.recv())
+                .await
+                .expect("timed out waiting for daemon event")
+                .expect("daemon closed event stream");
+            if let DaemonEvent::PaneExited {
+                session_id,
+                pane_id,
+                exit_code,
+            } = ev
+            {
+                if session_id == target_session_id && pane_id == target_pane_id {
+                    return exit_code;
+                }
+            }
         }
     }
 }
@@ -406,4 +436,51 @@ async fn windows_crash_recovery_resumes_agy_and_reconciles_history() {
         .await
         .expect("daemon shutdown")
         .expect("daemon task ok");
+}
+
+#[tokio::test]
+async fn windows_shell_exit_command_emits_pane_exited_and_closes_session() {
+    let daemon = WinTestDaemon::start("win-e2e-exit").await;
+    let mut client = WinTestClient::connect(&daemon.endpoint).await;
+
+    let (session_id, pane_id) = match client
+        .request(ClientRequest::CreateSession {
+            cwd: Some(daemon._dir.path().to_string_lossy().into_owned()),
+            shell: Some("powershell.exe".to_string()),
+            incognito: false,
+            cols: 120,
+            rows: 30,
+        })
+        .await
+    {
+        DaemonResponse::SessionCreated { session } => {
+            (session.session.id, session.panes[0].pane_id.clone())
+        }
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+
+    client
+        .wait_for_pty_contains(&pane_id, "> ", Duration::from_secs(25))
+        .await;
+
+    // Running `exit` inside PowerShell must terminate ConPTY cleanly, emit `PaneExited`,
+    // and remove the session from active live sessions so the tab closes automatically.
+    client.send_pty(&pane_id, b"exit\r").await;
+
+    let exit_code = client
+        .wait_for_pane_exited(&session_id, &pane_id, Duration::from_secs(15))
+        .await;
+    assert_eq!(exit_code, Some(0));
+
+    let live_sessions = match client.request(ClientRequest::ListSessions).await {
+        DaemonResponse::SessionList { sessions } => sessions,
+        other => panic!("expected SessionList, got {other:?}"),
+    };
+    assert!(
+        live_sessions.iter().all(|s| s.session.id != session_id),
+        "exited Windows session must no longer appear in ListSessions: {live_sessions:?}"
+    );
+
+    drop(client);
+    daemon.stop().await;
 }
