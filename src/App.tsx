@@ -517,7 +517,7 @@ export function App() {
     applyThemeToDocument(config.theme);
   }, [config.theme]);
 
-  // Chrome/Firefox behavior: when all tabs (terminal, History, Settings) are closed in a window
+  // Browser-style behavior: when all tabs (terminal, History, Settings) are closed in a window
   // while at least one other Termon window is open, automatically close this empty window.
   // When only 1 window remains, keep it open and display "No open terminal sessions. / New Tab".
   useEffect(() => {

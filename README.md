@@ -8,7 +8,7 @@
 
 **Termon** is a fast, **100% offline**, browser-style cross-platform desktop terminal for **Linux, macOS, and Windows** built with **Rust**, **Tauri v2**, **React**, and **WebGL xterm.js**.
 
-Traditional terminals like **Konsole** or **GNOME Terminal** destroy running processes the instant you misclick `×`, forget your split-pane layout and working directories after a crash, and make it painful to find what you ran two days ago. **Termon** pairs a persistent native Rust PTY daemon (`termond`) with Chrome-grade tab/window management and SQLite FTS5 session history — so your workflow never gets lost.
+Traditional terminals like **Konsole** or **GNOME Terminal** destroy running processes the instant you misclick `×`, forget your split-pane layout and working directories after a crash, and make it painful to find what you ran two days ago. **Termon** pairs a persistent native Rust PTY daemon (`termond`) with browser-style tab/window management and SQLite FTS5 session history — so your workflow never gets lost.
 
 <p align="center">
   <img src="docs/media/termon-demo-1440p.gif" alt="Termon 1440p interactive workflow walkthrough: multi-tab splits, live Command Log, Session & Split Lineage History, Theme Studio, Anonymous Mode, and About" width="100%" />
@@ -23,7 +23,7 @@ Traditional terminals like **Konsole** or **GNOME Terminal** destroy running pro
 | **Live Undo Grace (`Ctrl+Shift+T`)** — rescues accidentally closed tabs with running processes (`msfconsole`, `ssh`, builds) alive | **Yes (Live Reattach)** | No (kills process) | No | No |
 | **Searchable Session, Command, Folder & Output History (`Ctrl+H`)** backed by local SQLite FTS5 | **Yes (Full-Text)** | Scrollback only | Scrollback only | Cloud-tied |
 | **Exact Split-Pane Lineage & `Reopen Split`** — restores closed splits directly inside their original tab & folder | **Yes** | No | No | No |
-| **Chrome-Style Cross-Window Tab Drag** — drag a live tab out to a new window or into another window with zero shell restart | **Yes (Live PTY)** | Partial / Limited | No | Partial |
+| **Browser-Style Cross-Window Tab Drag** — drag a live tab out to a new window or into another window with zero shell restart | **Yes (Live PTY)** | Partial / Limited | No | Partial |
 | **30s Scrollback Checkpoints & Crash Recovery** — restores tabs, folders & scrollback after crashes | **Yes** | No | No | Partial |
 | **Zero-Trace Anonymous Mode (`Ctrl+Shift+N`)** — disables SQLite + shell history (`HISTFILE=/dev/null`, `fish_private_mode=1`) | **Yes** | No | No | No |
 | **Smart AI Session Resume** — 1-click resume for `claude --continue` & `agy` | **Yes** | No | No | Proprietary AI |
@@ -81,11 +81,11 @@ Download **`termon-0.1.0-macos-arm64.dmg`** from [GitHub Releases](https://githu
 ## Features
 
 - **Background PTY Daemon (`termond`):** Keeps live shells decoupled from desktop windows over Unix domain sockets / Windows named pipes (`0600` private permissions) with binary PTY framing, bounded scrollback buffers, and SQLite (WAL + FTS5) persistence.
-- **Chrome-Style Tabs & Multi-Window Transfer (Zero Shell Restart):**
+- **Browser-Style Tabs & Multi-Window Transfer (Zero Shell Restart):**
   - Reorder any tab freely (terminal sessions, `⏱ History`, and `⚙ Settings`).
   - **Drag a tab out** vertically to detach its live shell into a new window without restarting it.
   - **Drag a tab onto another Termon window's tab bar** to merge it straight back (automatically closing the emptied window).
-  - **Chrome/Firefox empty-window closing:** Closing the last tab in a secondary window closes that window automatically, while the last remaining window stays open with a quick `+ New Tab` prompt.
+  - **Browser-style empty-window closing:** Closing the last tab in a secondary window closes that window automatically, while the last remaining window stays open with a quick `+ New Tab` prompt.
   - **Right-click any terminal tab** for **Move Tab to New Window**, **Move Tab to Window → Window N**, **Merge All Windows**, and **Close Tab**.
   - **Smart external launches:** Launching Termon via `Ctrl+Alt+T` in your home folder opens an independent window; opening Termon from a specific project folder (`Open in Termon`) or script (`Run in Termon`) attaches as a new tab in your existing Termon window.
 - **Recursive Split Panes:** Split vertically or horizontally to any depth, drag dividers to resize, double-click a divider to reset 50/50, navigate panes directionally, and zoom/unzoom individual panes.
@@ -103,7 +103,7 @@ Download **`termon-0.1.0-macos-arm64.dmg`** from [GitHub Releases](https://githu
 
 ## Keyboard Shortcuts
 
-Termon uses one clean, unified Chrome-style keymap everywhere (also viewable anytime inside **`⚙ Settings → Shortcuts`**):
+Termon uses one clean, unified browser-style keymap everywhere (also viewable anytime inside **`⚙ Settings → Shortcuts`**):
 
 | Action | Linux / Windows | macOS |
 | --- | --- | --- |

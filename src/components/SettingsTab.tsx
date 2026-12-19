@@ -543,7 +543,7 @@ export function SettingsTab({
               <div>
                 <h2 className="settings-section__title">Appearance &amp; Theme</h2>
                 <p className="settings-section__desc">
-                  Customize terminal palettes, UI chrome colors, window opacity, and font size.
+                  Customize terminal palettes, interface colors, window opacity, and font size.
                   Changes apply live across all open tabs.
                 </p>
               </div>
@@ -695,9 +695,9 @@ export function SettingsTab({
               </div>
             </div>
 
-            {/* 2. Font Size & UI Chrome Transparency */}
+            {/* 2. Font Size & Window Opacity */}
             <div className="settings-card">
-              <h3 className="settings-card__title">Typography &amp; Chrome</h3>
+              <h3 className="settings-card__title">Typography &amp; Interface</h3>
 
               <div className="settings-control-row">
                 <div className="settings-control-row__info">
@@ -793,7 +793,7 @@ export function SettingsTab({
               </div>
             </div>
 
-            {/* 3. Custom Chrome & Terminal Colors (BroCode Style) */}
+            {/* 3. Custom Interface & Terminal Colors (BroCode Style) */}
             <div className="settings-card">
               <h3 className="settings-card__title">Custom Colors</h3>
 
@@ -809,7 +809,7 @@ export function SettingsTab({
                   <span className="settings-control-row__label">Match Text &amp; Border Color</span>
                   <span className="settings-control-row__hint">
                     {themeConfig.sync_text_to_border
-                      ? `Single unified chrome color (${resolvedTheme.effectiveColors.uiBorder.toUpperCase()})`
+                      ? `Single unified interface color (${resolvedTheme.effectiveColors.uiBorder.toUpperCase()})`
                       : "Pick UI border/accent and UI text colors separately"}
                   </span>
                 </div>
@@ -1046,7 +1046,7 @@ export function SettingsTab({
               <div>
                 <h2 className="settings-section__title">Keyboard Shortcuts</h2>
                 <p className="settings-section__desc">
-                  Unified Chrome-style shortcuts for tabs, split panes, history, and clipboard.
+                  Unified browser-style shortcuts for tabs, split panes, history, and clipboard.
                 </p>
               </div>
             </header>
@@ -1219,7 +1219,7 @@ export function SettingsTab({
                   </span>
                 </div>
                 <div className="settings-about-feature">
-                  <span className="settings-about-feature__title">Chrome-Style Windows</span>
+                  <span className="settings-about-feature__title">Browser-Style Windows</span>
                   <span className="settings-about-feature__desc">
                     Drag tabs to reorder, detach into new windows, or merge live across windows
                     without restarting shells.
