@@ -705,8 +705,7 @@ pub fn suggest_resume_for_shell(
     }
 
     if base_lower == "goose" {
-        let has_resume =
-            has_subcommand(argv, "session") || has_any_flag(argv, &["--resume", "-r"]);
+        let has_resume = has_subcommand(argv, "session") || has_any_flag(argv, &["--resume", "-r"]);
         let suggested = if has_resume {
             preserved
         } else {

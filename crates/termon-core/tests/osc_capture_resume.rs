@@ -167,8 +167,8 @@ fn smart_resume_covers_codex_gemini_opencode_aider_goose_and_custom_future_ai_cl
     assert_eq!(codex_id.suggested_command, "codex resume 0195a1b2");
     assert_eq!(codex_id.kind, ResumeKind::Relaunch);
 
-    let codex_win = suggest_resume("C:\\Tools\\Codex.EXE", &["Codex.EXE".into()], true, &[])
-        .unwrap();
+    let codex_win =
+        suggest_resume("C:\\Tools\\Codex.EXE", &["Codex.EXE".into()], true, &[]).unwrap();
     assert_eq!(codex_win.suggested_command, "codex resume --last");
     assert_eq!(codex_win.kind, ResumeKind::Relaunch);
 
@@ -202,8 +202,8 @@ fn smart_resume_covers_codex_gemini_opencode_aider_goose_and_custom_future_ai_cl
 
     // Any brand-new future AI CLI added by a user in smart_resume_rules always relaunches
     let future_rules = vec![SmartResumeRule::new("future-ai", "future-ai --resume-last")];
-    let future_cli = suggest_resume("future-ai", &["future-ai".into()], true, &future_rules)
-        .unwrap();
+    let future_cli =
+        suggest_resume("future-ai", &["future-ai".into()], true, &future_rules).unwrap();
     assert_eq!(future_cli.suggested_command, "future-ai --resume-last");
     assert_eq!(future_cli.kind, ResumeKind::Relaunch);
 }
