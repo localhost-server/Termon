@@ -189,11 +189,39 @@ jobs:
           </plist>
           EOF
 
-          DMG_STAGE="dmg-stage"
-          mkdir -p "${DMG_STAGE}"
-          cp -R "${APP_DIR}" "${DMG_STAGE}/"
-          ln -s /Applications "${DMG_STAGE}/Applications"
-          hdiutil create -volname "Termon ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "release-artifacts/termon-${VERSION}-macos-arm64.dmg"
+          DMG_OUT="release-artifacts/termon-${VERSION}-macos-arm64.dmg"
+          DMG_SRC="dmg-app-src"
+          rm -rf "${DMG_SRC}" "${DMG_OUT}"
+          mkdir -p "${DMG_SRC}"
+          cp -R "${APP_DIR}" "${DMG_SRC}/"
+
+          # Build a branded dark Termon DMG window with drag-to-Applications artwork (fallback to hdiutil if needed)
+          if command -v brew >/dev/null 2>&1; then
+            brew list create-dmg >/dev/null 2>&1 || brew install create-dmg || true
+          fi
+          if command -v create-dmg >/dev/null 2>&1 && [ -f "scripts/macos/assets/dmg-background.png" ]; then
+            create-dmg \
+              --volname "Termon ${VERSION}" \
+              --volicon "${APP_DIR}/Contents/Resources/icon.icns" \
+              --background "scripts/macos/assets/dmg-background.png" \
+              --window-pos 200 120 \
+              --window-size 660 400 \
+              --icon-size 96 \
+              --icon "Termon.app" 180 205 \
+              --hide-extension "Termon.app" \
+              --app-drop-link 480 205 \
+              --no-internet-enable \
+              "${DMG_OUT}" \
+              "${DMG_SRC}" || true
+          fi
+          if [ ! -f "${DMG_OUT}" ]; then
+            DMG_STAGE="dmg-stage"
+            rm -rf "${DMG_STAGE}"
+            mkdir -p "${DMG_STAGE}"
+            cp -R "${APP_DIR}" "${DMG_STAGE}/"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            hdiutil create -volname "Termon ${VERSION}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
+          fi
 
           STAGE="termon-${VERSION}-macos-arm64"
           mkdir -p "${STAGE}"
@@ -233,12 +261,16 @@ jobs:
           $stageAbs = (Resolve-Path $stage).Path
           $iconAbs = (Resolve-Path "src-tauri/icons/icon.ico").Path
           $licenseAbs = (Resolve-Path "LICENSE").Path
+          $sidebarAbs = (Resolve-Path "scripts/windows/assets/sidebar.bmp").Path
+          $headerAbs = (Resolve-Path "scripts/windows/assets/header.bmp").Path
           $outExe = Join-Path (Resolve-Path "release-artifacts").Path "Termon-$version-windows-x86_64-setup.exe"
           & $makensis `
             "/DVERSION=$version" `
             "/DSTAGE_DIR=$stageAbs" `
             "/DICON_FILE=$iconAbs" `
             "/DLICENSE_FILE=$licenseAbs" `
+            "/DSIDEBAR_BMP=$sidebarAbs" `
+            "/DHEADER_BMP=$headerAbs" `
             "/DOUT_FILE=$outExe" `
             "scripts/windows/termon.nsi"
           if ($LASTEXITCODE -ne 0) {

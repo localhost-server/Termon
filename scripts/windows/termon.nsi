@@ -22,6 +22,12 @@ Unicode True
 !ifndef OUT_FILE
   !define OUT_FILE "Termon-${VERSION}-windows-x86_64-setup.exe"
 !endif
+!ifndef SIDEBAR_BMP
+  !define SIDEBAR_BMP "assets\sidebar.bmp"
+!endif
+!ifndef HEADER_BMP
+  !define HEADER_BMP "assets\header.bmp"
+!endif
 
 !define APP_NAME "Termon"
 !define APP_PUBLISHER "Anshu Kumar (KaliAnsh)"
@@ -34,21 +40,43 @@ InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+BrandingText "${APP_NAME} ${VERSION} — Offline Browser-Style Terminal"
+InstallColors EEF2FF 090B13
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
-!define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_NAME}, a fast offline browser-style terminal with session history, splits, and crash restore.$\r$\n$\r$\nClick Next to continue."
+
+; Termon dark obsidian + indigo/cyan installer branding
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "${HEADER_BMP}"
+!define MUI_HEADERIMAGE_UNBITMAP "${HEADER_BMP}"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${SIDEBAR_BMP}"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${SIDEBAR_BMP}"
+!define MUI_BGCOLOR "0B0E17"
+!define MUI_HEADER_TRANSPARENT_TEXT
+!define MUI_CUSTOMFUNCTION_GUIINIT TermonGuiInit
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.TermonGuiInit
+
+!define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION}"
+!define MUI_WELCOMEPAGE_TEXT "Install ${APP_NAME} — a lightweight, 100% offline browser-style terminal with Live Undo Close, offline command history, AI CLI Smart Resume, and Anonymous windows.$\r$\n$\r$\nClick Next to continue."
+!define MUI_FINISHPAGE_TITLE "${APP_NAME} ${VERSION} is Ready"
+!define MUI_FINISHPAGE_TEXT "${APP_NAME} has been installed on your computer.$\r$\n$\r$\nPress Ctrl+Shift+T anytime to reopen a closed running tab, or Ctrl+H for offline history."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\termon.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
+!define MUI_FINISHPAGE_LINK "Visit ${APP_NAME} on GitHub"
+!define MUI_FINISHPAGE_LINK_LOCATION "${APP_URL}"
+!define MUI_FINISHPAGE_LINK_COLOR "818CF8"
 
 ; Installer pages
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${LICENSE_FILE}"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller pages
@@ -56,6 +84,36 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+Function TermonGuiInit
+  ; Style the top header banner in Termon's dark obsidian palette to seamlessly match header.bmp
+  GetDlgItem $0 $HWNDPARENT 1034
+  SetCtlColors $0 EEF2FF 0B0E17
+  GetDlgItem $0 $HWNDPARENT 1037
+  SetCtlColors $0 EEF2FF 0B0E17
+  GetDlgItem $0 $HWNDPARENT 1038
+  SetCtlColors $0 A5B4FC 0B0E17
+FunctionEnd
+
+Function un.TermonGuiInit
+  GetDlgItem $0 $HWNDPARENT 1034
+  SetCtlColors $0 EEF2FF 0B0E17
+  GetDlgItem $0 $HWNDPARENT 1037
+  SetCtlColors $0 EEF2FF 0B0E17
+  GetDlgItem $0 $HWNDPARENT 1038
+  SetCtlColors $0 A5B4FC 0B0E17
+FunctionEnd
+
+Function WelcomeShow
+  SetCtlColors $mui.WelcomePage.Title EEF2FF 0B0E17
+  SetCtlColors $mui.WelcomePage.Text C7D2FE 0B0E17
+FunctionEnd
+
+Function FinishShow
+  SetCtlColors $mui.FinishPage.Title EEF2FF 0B0E17
+  SetCtlColors $mui.FinishPage.Text C7D2FE 0B0E17
+  SetCtlColors $mui.FinishPage.Run EEF2FF 0B0E17
+FunctionEnd
 
 Section "${APP_NAME} (Required)" SecCore
   SectionIn RO
