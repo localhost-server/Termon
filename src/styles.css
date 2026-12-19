@@ -3120,3 +3120,32 @@ body,
 .undo-toast__btn--kill:hover {
   background: rgba(220, 38, 38, 0.3);
 }
+
+/* Compact chrome when resized down to a mini corner window (down to 240x140) */
+@media (max-width: 380px) {
+  .tabbar {
+    height: 32px;
+    padding: 0 4px;
+    gap: 3px;
+  }
+
+  .tabbar__tab {
+    height: 24px;
+    min-width: 48px;
+    max-width: 115px;
+    padding: 0 4px 0 6px;
+    gap: 4px;
+    font-size: 11px;
+  }
+
+  .tabbar__new-tab,
+  .tabbar__icon-btn {
+    width: 22px;
+    height: 22px;
+    font-size: 12px;
+  }
+
+  .tabbar__actions {
+    gap: 2px;
+  }
+}

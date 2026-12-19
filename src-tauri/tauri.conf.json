@@ -14,8 +14,8 @@
         "title": "Termon",
         "width": 1200,
         "height": 780,
-        "minWidth": 640,
-        "minHeight": 420,
+        "minWidth": 240,
+        "minHeight": 140,
         "transparent": true,
         "resizable": true
       }

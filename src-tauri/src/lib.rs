@@ -47,8 +47,8 @@ const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SINGLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_WINDOW_WIDTH: f64 = 1200.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 780.0;
-const MIN_WINDOW_WIDTH: f64 = 640.0;
-const MIN_WINDOW_HEIGHT: f64 = 420.0;
+const MIN_WINDOW_WIDTH: f64 = 240.0;
+const MIN_WINDOW_HEIGHT: f64 = 140.0;
 
 /// Window identity and incognito flag returned by `get_window_mode`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
