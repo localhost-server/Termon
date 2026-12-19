@@ -2178,7 +2178,10 @@ describe("App integration", () => {
     ipcMocks.createSession.mockResolvedValueOnce(sess);
 
     render(<App />);
-    await waitFor(() => expect(ipcMocks.createSession).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(document.querySelector('[data-pane-id="pane-drop"]')).toBeTruthy();
+      expect(ipcMocks.listeners.filesDropped.size).toBeGreaterThan(0);
+    });
     mockTerminalState.pastes = [];
 
     act(() => {
