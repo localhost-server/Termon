@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use termon_core::protocol::{
-    default_ipc_endpoint_name, encode_daemon_message, encode_frame, try_decode_frame,
+    default_ipc_endpoint_name, encode_daemon_message, encode_frame, try_decode_frame, DaemonEvent,
     DaemonMessage, DaemonResponse, Frame,
 };
 use thiserror::Error;
@@ -21,6 +21,8 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 const DEFAULT_IDLE_GRACE: Duration = Duration::from_secs(2);
 const CLIENT_OUTBOX_CAPACITY: usize = 1024;
+const LAG_RESYNC_COALESCE: Duration = Duration::from_millis(150);
+const LAG_RESYNC_MAX_DELAY: Duration = Duration::from_millis(500);
 
 /// Errors returned while binding or running [`DaemonServer`].
 #[derive(Debug, Error)]
@@ -282,7 +284,19 @@ async fn handle_client(
     let mut pty_rx = manager.subscribe_pty();
     let broadcast_tx = out_tx.clone();
     let forwarder_task = tokio::spawn(async move {
+        let mut pending_lag_skipped: u64 = 0;
+        let mut lag_deadline: Option<tokio::time::Instant> = None;
+        let mut lag_first_at: Option<tokio::time::Instant> = None;
+
         loop {
+            let sleep_fut = async {
+                if let Some(deadline) = lag_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
                 biased;
                 ev_res = event_rx.recv() => match ev_res {
@@ -298,6 +312,20 @@ async fn handle_client(
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
+                () = sleep_fut, if lag_deadline.is_some() => {
+                    let skipped_frames = std::mem::take(&mut pending_lag_skipped);
+                    lag_deadline = None;
+                    lag_first_at = None;
+                    if skipped_frames > 0 {
+                        if let Ok(wire) = encode_daemon_message(&DaemonMessage::Event(
+                            DaemonEvent::PtyOutputLagged { skipped_frames },
+                        )) {
+                            if broadcast_tx.send(wire).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 pty_res = pty_rx.recv() => match pty_res {
                     Ok(PtyBroadcast { pane_id, data }) => {
                         if let Ok(wire) = encode_frame(&Frame::PtyData { pane_id, data }) {
@@ -308,6 +336,10 @@ async fn handle_client(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!(skipped, "IPC client PTY output receiver lagged");
+                        let now = tokio::time::Instant::now();
+                        let first = *lag_first_at.get_or_insert(now);
+                        pending_lag_skipped = pending_lag_skipped.saturating_add(skipped);
+                        lag_deadline = Some((now + LAG_RESYNC_COALESCE).min(first + LAG_RESYNC_MAX_DELAY));
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },

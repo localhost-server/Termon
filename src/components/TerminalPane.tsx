@@ -23,6 +23,7 @@ import { resolveShortcut, type ShortcutAction } from "../lib/shortcuts";
 export interface TerminalPaneHandle {
   write: (data: string | Uint8Array) => void;
   writeReplay: (data: string | Uint8Array) => void;
+  resetAndReplay: (data: string | Uint8Array) => void;
   paste: (text: string) => void;
   scrollToLine: (line: number) => void;
   findNext: (query: string) => boolean;
@@ -351,6 +352,26 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
           cleared = true;
           replayingScrollbackRef.current = Math.max(0, replayingScrollbackRef.current - 1);
         };
+        term.write(safe, done);
+        const timer = window.setTimeout(done, 150);
+        replayTimersRef.current.push(timer);
+      },
+      resetAndReplay: (data: string | Uint8Array) => {
+        const term = terminalRef.current;
+        if (!term) return;
+        const text =
+          typeof data === "string"
+            ? data
+            : new TextDecoder("utf-8", { fatal: false }).decode(data);
+        const safe = sanitizeRestoredScrollback(text);
+        replayingScrollbackRef.current += 1;
+        let cleared = false;
+        const done = () => {
+          if (cleared) return;
+          cleared = true;
+          replayingScrollbackRef.current = Math.max(0, replayingScrollbackRef.current - 1);
+        };
+        term.reset();
         term.write(safe, done);
         const timer = window.setTimeout(done, 150);
         replayTimersRef.current.push(timer);

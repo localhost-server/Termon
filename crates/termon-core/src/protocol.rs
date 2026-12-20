@@ -449,6 +449,12 @@ pub enum DaemonEvent {
     ConfigUpdated {
         config: Config,
     },
+    /// Emitted (coalesced) when a slow/stalled client's PTY broadcast receiver lagged and
+    /// skipped raw output frames, signaling the client to resync active panes from `termond`'s
+    /// monotonic scrollback ring buffer via `attach_pane`.
+    PtyOutputLagged {
+        skipped_frames: u64,
+    },
 }
 
 /// Encode a [`Frame`] into `[u32 body_len BE][u8 frame_type][payload]`, rejecting bodies > 16 MiB.

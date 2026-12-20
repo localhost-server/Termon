@@ -604,6 +604,10 @@ export type DaemonEvent =
   | {
       type: "config_updated";
       config: Config;
+    }
+  | {
+      type: "pty_output_lagged";
+      skipped_frames: number;
     };
 
 // ---------------------------------------------------------------------------

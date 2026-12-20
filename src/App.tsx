@@ -511,6 +511,8 @@ export function App() {
   settingsTabActiveRef.current = settingsTabActive;
   const tabOrderRef = useRef(tabOrder);
   tabOrderRef.current = tabOrder;
+  const lagResyncInFlightRef = useRef(false);
+  const lagResyncQueuedRef = useRef(false);
 
   const resolvedTheme = useMemo(() => resolveTheme(config.theme), [config.theme]);
 
@@ -679,21 +681,21 @@ export function App() {
     }
   }, []);
 
+  const scheduleAltScreenRedraw = useCallback((paneId: string) => {
+    window.setTimeout(() => {
+      const liveHandle = paneHandlesRef.current.get(paneId);
+      const size = liveHandle?.fit();
+      if (size && size.cols > 2 && size.rows > 0) {
+        void ipc
+          .resizePty(paneId, size.cols - 1, size.rows)
+          .then(() => ipc.resizePty(paneId, size.cols, size.rows))
+          .catch(() => {});
+      }
+    }, 40);
+  }, []);
+
   const reattachLivePanesScrollback = useCallback(
     (restoredList: RestoredSessionData[], skipPaneIds?: ReadonlySet<string>) => {
-      const scheduleAltScreenRedraw = (paneId: string) => {
-        window.setTimeout(() => {
-          const liveHandle = paneHandlesRef.current.get(paneId);
-          const size = liveHandle?.fit();
-          if (size && size.cols > 2 && size.rows > 0) {
-            void ipc
-              .resizePty(paneId, size.cols - 1, size.rows)
-              .then(() => ipc.resizePty(paneId, size.cols, size.rows))
-              .catch(() => {});
-          }
-        }, 40);
-      };
-
       for (const restored of restoredList) {
         for (const rp of restored.panes) {
           if (!rp.reattached_live) continue;
@@ -750,7 +752,7 @@ export function App() {
         }
       }
     },
-    [],
+    [scheduleAltScreenRedraw],
   );
 
   const scheduleAutoResumeAiPanes = useCallback((restoredList: RestoredSessionData[]) => {
@@ -1548,6 +1550,49 @@ export function App() {
           case "config_updated":
             setConfig(ev.config);
             break;
+
+          case "pty_output_lagged": {
+            const runResync = async () => {
+              if (lagResyncInFlightRef.current) {
+                lagResyncQueuedRef.current = true;
+                return;
+              }
+              lagResyncInFlightRef.current = true;
+              try {
+                const activePaneIds: string[] = [];
+                for (const sess of sessionsRef.current) {
+                  for (const paneId of Object.keys(sess.panes)) {
+                    activePaneIds.push(paneId);
+                  }
+                }
+                await Promise.all(
+                  activePaneIds.map(async (paneId) => {
+                    try {
+                      const attached = await ipc.attachPane(paneId);
+                      if (attached.alt_screen) {
+                        scheduleAltScreenRedraw(paneId);
+                        return;
+                      }
+                      const handle = paneHandlesRef.current.get(paneId);
+                      if (handle && attached.scrollback_lines.length > 0) {
+                        handle.resetAndReplay(attached.scrollback_lines.join("\r\n"));
+                      }
+                    } catch {
+                      // Ignore panes closed while resync was in flight
+                    }
+                  }),
+                );
+              } finally {
+                lagResyncInFlightRef.current = false;
+                if (lagResyncQueuedRef.current) {
+                  lagResyncQueuedRef.current = false;
+                  void runResync();
+                }
+              }
+            };
+            void runResync();
+            break;
+          }
         }
       }),
     );

@@ -47,6 +47,7 @@ const mockTerminalState = vi.hoisted(() => ({
   pastes: [] as string[],
   findNextCalls: [] as string[],
   findPreviousCalls: [] as string[],
+  resetCount: 0,
 }));
 
 vi.mock("@xterm/xterm", () => {
@@ -65,6 +66,9 @@ vi.mock("@xterm/xterm", () => {
     });
     scrollToLine = vi.fn();
     clear = vi.fn();
+    reset = vi.fn(() => {
+      mockTerminalState.resetCount += 1;
+    });
     focus = vi.fn();
     hasSelection = vi.fn(() => false);
     getSelection = vi.fn(() => "");
@@ -2312,5 +2316,40 @@ describe("App integration", () => {
       expect(ipcMocks.createSession).toHaveBeenCalledTimes(1);
     });
     expect(ipcMocks.restoreBatch).not.toHaveBeenCalled();
+  });
+
+  it("resyncs active non-alt-screen panes from termond scrollback on coalesced pty_output_lagged events", async () => {
+    const sess = makeLiveSession("sess-lag", "pane-lag", "/home/kali/app");
+    ipcMocks.createSession.mockResolvedValueOnce(sess);
+    ipcMocks.attachPane.mockResolvedValue({
+      pane_id: "pane-lag",
+      cwd: "/home/kali/app",
+      title: "app",
+      alt_screen: false,
+      scrollback_lines: ["LINE_070000_CLEAN", "LINE_070001_CLEAN"],
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(document.querySelector('[data-pane-id="pane-lag"]')).toBeTruthy();
+      expect(ipcMocks.listeners.daemonEvent.size).toBeGreaterThan(0);
+    });
+
+    mockTerminalState.writes = [];
+    mockTerminalState.resetCount = 0;
+
+    act(() => {
+      for (const listener of ipcMocks.listeners.daemonEvent) {
+        listener({ type: "pty_output_lagged", skipped_frames: 46877 });
+      }
+    });
+
+    await waitFor(() => {
+      expect(ipcMocks.attachPane).toHaveBeenCalledWith("pane-lag");
+      expect(mockTerminalState.resetCount).toBe(1);
+      expect(mockTerminalState.writes.some((w) => String(w).includes("LINE_070001_CLEAN"))).toBe(
+        true,
+      );
+    });
   });
 });

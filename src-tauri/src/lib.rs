@@ -42,6 +42,8 @@ pub const EVENT_TAB_DROP_PREVIEW: &str = "termon://tab-drop-preview";
 pub const EVENT_FILES_DROPPED: &str = "termon://files-dropped";
 
 const OUTBOX_CAPACITY: usize = 1024;
+const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(8);
+const PTY_COALESCE_MAX_BYTES: usize = 64 * 1024;
 const DAEMON_SPAWN_TIMEOUT: Duration = Duration::from_secs(3);
 const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SINGLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1439,19 +1441,64 @@ impl DaemonConnection {
             let mut read_half = &*reader_stream;
             let mut buf = Vec::with_capacity(16 * 1024);
             let mut chunk = [0u8; 8192];
+            let mut pty_coalesce: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut pty_last_emit: HashMap<String, tokio::time::Instant> = HashMap::new();
+            let mut pty_flush_at: Option<tokio::time::Instant> = None;
+
+            let emit_pty =
+                |pane_id: String,
+                 data: &[u8],
+                 now: tokio::time::Instant,
+                 last: &mut HashMap<String, tokio::time::Instant>| {
+                    if data.is_empty() {
+                        return;
+                    }
+                    let data_b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                    last.insert(pane_id.clone(), now);
+                    sink(BridgeEvent::PtyData(PtyDataEvent { pane_id, data_b64 }));
+                };
+
+            let flush_all_pty =
+                |pending_map: &mut HashMap<String, Vec<u8>>,
+                 flush_at: &mut Option<tokio::time::Instant>,
+                 last: &mut HashMap<String, tokio::time::Instant>| {
+                    if pending_map.is_empty() {
+                        *flush_at = None;
+                        return;
+                    }
+                    let now = tokio::time::Instant::now();
+                    for (pane_id, data) in pending_map.drain() {
+                        emit_pty(pane_id, &data, now, last);
+                    }
+                    *flush_at = None;
+                };
 
             loop {
                 if *writer_closed_rx.borrow() {
                     break;
                 }
+                let flush_sleep = async {
+                    if let Some(deadline) = pty_flush_at {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
                 let read_res = tokio::select! {
-                    res = read_half.read(&mut chunk) => res,
+                    res = read_half.read(&mut chunk) => Some(res),
+                    () = flush_sleep, if pty_flush_at.is_some() => {
+                        flush_all_pty(&mut pty_coalesce, &mut pty_flush_at, &mut pty_last_emit);
+                        None
+                    }
                     changed = writer_closed_rx.changed() => {
                         if changed.is_err() || *writer_closed_rx.borrow() {
                             break;
                         }
                         continue;
                     }
+                };
+                let Some(read_res) = read_res else {
+                    continue;
                 };
                 match read_res {
                     Ok(0) | Err(_) => break,
@@ -1475,6 +1522,13 @@ impl DaemonConnection {
                                         }
                                     }
                                     Ok(DaemonMessage::Event(ev)) => {
+                                        if matches!(ev, DaemonEvent::PtyOutputLagged { .. }) {
+                                            flush_all_pty(
+                                                &mut pty_coalesce,
+                                                &mut pty_flush_at,
+                                                &mut pty_last_emit,
+                                            );
+                                        }
                                         sink(BridgeEvent::DaemonEvent(Box::new(ev)));
                                     }
                                     Err(err) => {
@@ -1485,9 +1539,28 @@ impl DaemonConnection {
                                     }
                                 },
                                 Frame::PtyData { pane_id, data } => {
-                                    let data_b64 =
-                                        base64::engine::general_purpose::STANDARD.encode(&data);
-                                    sink(BridgeEvent::PtyData(PtyDataEvent { pane_id, data_b64 }));
+                                    let now = tokio::time::Instant::now();
+                                    let is_idle = !pty_coalesce.contains_key(&pane_id)
+                                        && pty_last_emit.get(&pane_id).is_none_or(|t| {
+                                            now.duration_since(*t) >= PTY_COALESCE_WINDOW
+                                        });
+                                    if is_idle && data.len() < PTY_COALESCE_MAX_BYTES {
+                                        emit_pty(pane_id, &data, now, &mut pty_last_emit);
+                                    } else {
+                                        let entry =
+                                            pty_coalesce.entry(pane_id.clone()).or_default();
+                                        entry.extend_from_slice(&data);
+                                        if entry.len() >= PTY_COALESCE_MAX_BYTES {
+                                            let batch =
+                                                pty_coalesce.remove(&pane_id).unwrap_or_default();
+                                            emit_pty(pane_id, &batch, now, &mut pty_last_emit);
+                                            if pty_coalesce.is_empty() {
+                                                pty_flush_at = None;
+                                            }
+                                        } else if pty_flush_at.is_none() {
+                                            pty_flush_at = Some(now + PTY_COALESCE_WINDOW);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1508,6 +1581,7 @@ impl DaemonConnection {
                 }
             }
 
+            flush_all_pty(&mut pty_coalesce, &mut pty_flush_at, &mut pty_last_emit);
             reader_alive.store(false, Ordering::SeqCst);
             writer_task.abort();
             if let Ok(mut map) = reader_pending.lock() {
