@@ -205,7 +205,7 @@ jobs:
               --volicon "${APP_DIR}/Contents/Resources/Termon.icns" \
               --background "scripts/macos/assets/dmg-background.png" \
               --window-pos 200 120 \
-              --window-size 660 400 \
+              --window-size 660 440 \
               --icon-size 96 \
               --icon "Termon.app" 180 205 \
               --hide-extension "Termon.app" \

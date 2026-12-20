@@ -529,6 +529,7 @@ pub fn suggest_resume_for_shell(
             | "goose"
             | "amp"
             | "kiro"
+            | "kiro-cli"
             | "cline"
             | "docker"
             | "podman"
@@ -586,6 +587,34 @@ pub fn suggest_resume_for_shell(
             suggested_command: preserved,
             kind: ResumeKind::Relaunch,
         });
+    }
+    if base_lower == "kiro-cli" {
+        let has_explicit_resume =
+            has_any_flag(argv, &["--resume", "-r", "--resume-id", "--resume-picker"]);
+        let has_non_chat_subcmd = argv
+            .get(1)
+            .is_some_and(|arg| !arg.starts_with('-') && arg != "chat");
+        let has_utility_flag = has_any_flag(
+            argv,
+            &[
+                "--list-sessions",
+                "-l",
+                "--delete-session",
+                "-d",
+                "--list-models",
+                "--help",
+                "-h",
+                "--version",
+                "-V",
+            ],
+        );
+        if has_explicit_resume || has_non_chat_subcmd || has_utility_flag {
+            return Some(ResumeSuggestion {
+                command: "kiro-cli".to_string(),
+                suggested_command: preserved,
+                kind: ResumeKind::Relaunch,
+            });
+        }
     }
 
     for rule in custom_rules {
@@ -718,6 +747,21 @@ pub fn suggest_resume_for_shell(
         };
         return Some(ResumeSuggestion {
             command: "goose".to_string(),
+            suggested_command: suggested,
+            kind: ResumeKind::Relaunch,
+        });
+    }
+
+    if base_lower == "kiro-cli" {
+        let suggested = if has_subcommand(argv, "chat") {
+            format!("{preserved} --resume")
+        } else if argv.len() > 1 {
+            format!("{preserved} chat --resume")
+        } else {
+            "kiro-cli chat --resume".to_string()
+        };
+        return Some(ResumeSuggestion {
+            command: "kiro-cli".to_string(),
             suggested_command: suggested,
             kind: ResumeKind::Relaunch,
         });
@@ -1385,5 +1429,81 @@ mod tests {
         )
         .expect("tmux attach");
         assert_eq!(t_attach.suggested_command, "tmux attach -t api");
+    }
+
+    #[test]
+    fn kiro_cli_supports_multi_instance_chat_resume_and_preserves_explicit_flags() {
+        let default_rules = crate::config::Config::default().smart_resume_rules;
+
+        let bare = suggest_resume("kiro-cli", &["kiro-cli".into()], true, &default_rules)
+            .expect("kiro-cli bare");
+        assert_eq!(bare.kind, ResumeKind::Relaunch);
+        assert_eq!(bare.command, "kiro-cli");
+        assert_eq!(bare.suggested_command, "kiro-cli chat --resume");
+
+        let chat_bare = suggest_resume(
+            "/home/kali/.local/bin/kiro-cli",
+            &["/home/kali/.local/bin/kiro-cli".into(), "chat".into()],
+            true,
+            &[],
+        )
+        .expect("kiro-cli chat");
+        assert_eq!(chat_bare.kind, ResumeKind::Relaunch);
+        assert_eq!(
+            chat_bare.suggested_command,
+            "/home/kali/.local/bin/kiro-cli chat --resume"
+        );
+
+        let chat_agent = suggest_resume(
+            "kiro-cli",
+            &[
+                "kiro-cli".into(),
+                "chat".into(),
+                "--agent".into(),
+                "backend".into(),
+            ],
+            false,
+            &[],
+        )
+        .expect("kiro-cli chat --agent");
+        assert_eq!(
+            chat_agent.suggested_command,
+            "kiro-cli chat --agent backend --resume"
+        );
+
+        let resume_id = suggest_resume(
+            "kiro-cli",
+            &[
+                "kiro-cli".into(),
+                "chat".into(),
+                "--resume-id".into(),
+                "sess-9f2a8c".into(),
+            ],
+            true,
+            &default_rules,
+        )
+        .expect("kiro-cli --resume-id");
+        assert_eq!(
+            resume_id.suggested_command,
+            "kiro-cli chat --resume-id sess-9f2a8c"
+        );
+
+        let picker = suggest_resume(
+            "kiro-cli",
+            &["kiro-cli".into(), "chat".into(), "--resume-picker".into()],
+            false,
+            &default_rules,
+        )
+        .expect("kiro-cli --resume-picker");
+        assert_eq!(picker.suggested_command, "kiro-cli chat --resume-picker");
+
+        let doctor = suggest_resume(
+            "kiro-cli",
+            &["kiro-cli".into(), "doctor".into()],
+            false,
+            &default_rules,
+        )
+        .expect("kiro-cli doctor");
+        assert_eq!(doctor.suggested_command, "kiro-cli doctor");
     }
 }

@@ -10,6 +10,7 @@ import {
   extractHttpUrls,
   isSafeHttpUrl,
   sanitizeRestoredScrollback,
+  shouldUseWebglRenderer,
   TerminalPane,
   trimTrailingEmptyPrompt,
   type TerminalPaneHandle,
@@ -646,6 +647,29 @@ describe("TabBar, SplitContainer, and ConfirmCloseModal", () => {
       typeof w === "string" ? w : new TextDecoder().decode(w),
     );
     expect(written).toEqual(["old-output\r\n", "LIVE_PROMPT> "]);
+  });
+
+  it("shouldUseWebglRenderer disables WebGL on macOS WKWebView and transparent windows while keeping it on opaque Linux/Windows", () => {
+    // Issue #6: macOS WKWebView silently renders blank black canvases with WebglAddon.
+    expect(
+      shouldUseWebglRenderer(
+        100,
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+        "MacIntel",
+      ),
+    ).toBe(false);
+    expect(shouldUseWebglRenderer(100, "", "MacARM64")).toBe(false);
+    // Transparent windows must use DOM renderer for alpha translucency on all OSes.
+    expect(shouldUseWebglRenderer(95, "Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64")).toBe(
+      false,
+    );
+    // Opaque Linux and Windows retain WebGL acceleration.
+    expect(shouldUseWebglRenderer(100, "Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64")).toBe(
+      true,
+    );
+    expect(shouldUseWebglRenderer(100, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Win32")).toBe(
+      true,
+    );
   });
 
   it("extractHttpUrls detects http/https links, strips trailing punctuation, and preserves balanced parens", () => {

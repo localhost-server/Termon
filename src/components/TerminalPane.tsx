@@ -52,6 +52,24 @@ export function sanitizeRestoredScrollback(text: string): string {
   return text.replace(RESTORE_UNSAFE_ESCAPE_RE, "");
 }
 
+/**
+ * macOS WKWebView (Apple Silicon / Metal) can initialize xterm's WebglAddon silently
+ * without throwing or firing onContextLoss while rendering a completely blank black
+ * terminal canvas. Skip WebglAddon on macOS WebKit so xterm uses its built-in DOM
+ * renderer there, while keeping WebGL GPU acceleration on Linux and Windows.
+ */
+export function shouldUseWebglRenderer(
+  windowOpacityPct: number,
+  userAgent: string = typeof navigator !== "undefined" ? navigator.userAgent : "",
+  platform: string = typeof navigator !== "undefined" ? navigator.platform : "",
+): boolean {
+  if (windowOpacityPct < 100) return false;
+  if (/mac/i.test(platform) || /Macintosh|Mac OS X/i.test(userAgent)) {
+    return false;
+  }
+  return true;
+}
+
 const HTTP_URL_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
 const UNCONDITIONAL_TRAILING_PUNCT = new Set([".", ",", ";", ":", "!", "?", "'", '"']);
 const BALANCED_TRAILING_PAIRS: Record<string, string> = {
@@ -461,7 +479,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
         webglAddonRef.current = null;
       }
     };
-    if (windowOpacityRef.current >= 100) {
+    if (shouldUseWebglRenderer(windowOpacityRef.current)) {
       attachWebgl();
     }
 
@@ -813,7 +831,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     const term = terminalRef.current;
     if (!term || !term.options) return;
     const wantsTransparent = windowOpacityPct < 100;
-    if (wantsTransparent && webglAddonRef.current) {
+    const allowWebgl = shouldUseWebglRenderer(windowOpacityPct);
+    if (!allowWebgl && webglAddonRef.current) {
       try {
         webglAddonRef.current.dispose();
       } catch {
@@ -824,7 +843,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     term.options.allowTransparency = wantsTransparent;
     const nextTheme = terminalTheme ?? TERMON_THEME;
     term.options.theme = nextTheme;
-    if (!wantsTransparent && !webglAddonRef.current) {
+    if (allowWebgl && !webglAddonRef.current) {
       try {
         const addon = new WebglAddon();
         addon.onContextLoss(() => {

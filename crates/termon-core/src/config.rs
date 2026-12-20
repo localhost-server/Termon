@@ -170,6 +170,7 @@ fn default_smart_resume_rules() -> Vec<SmartResumeRule> {
         SmartResumeRule::new("gemini", "gemini --resume"),
         SmartResumeRule::new("opencode", "opencode --continue"),
         SmartResumeRule::new("aider", "aider --restore-chat-history"),
+        SmartResumeRule::new("kiro-cli", "kiro-cli chat --resume"),
     ]
 }
 

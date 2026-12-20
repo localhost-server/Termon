@@ -389,8 +389,8 @@ fn shell_hooks_generate_cross_platform_shims_and_incognito_isolation() {
     );
     assert!(zshrc_src.contains("HISTFILE=/dev/null"));
     assert!(
-        zshrc_src.contains("${PS1:-}"),
-        "zsh/.zshrc must guard PS1 against set -u / NO_UNSET"
+        zshrc_src.contains(r#"PS1=$'%{\033]133;A\007%}'"${PS1:-}"$'%{\033]133;B\007%}'"#),
+        "zsh/.zshrc must guard PS1 against set -u / NO_UNSET and use ANSI-C quoting for OSC 133"
     );
 
     // 2. Bash (--rcfile + HISTFILE=/dev/null)
@@ -421,8 +421,8 @@ fn shell_hooks_generate_cross_platform_shims_and_incognito_isolation() {
         "bash-init.sh must preserve $? before invoking original PROMPT_COMMAND"
     );
     assert!(
-        bash_src.contains("${PS1:-}\\[\\033]133;B\\007\\]"),
-        "bash-init.sh must guard PS1 against set -u"
+        bash_src.contains(r#""${PS1:-}"$'\[\033]133;B\007\]'"#),
+        "bash-init.sh must guard PS1 against set -u and use ANSI-C quoting for OSC 133"
     );
 
     // 3. Fish (XDG_DATA_DIRS + fish_private_mode=1)

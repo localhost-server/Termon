@@ -83,7 +83,7 @@ __termon_prompt_command() {
     printf '\033]7;file://%s%s\007' "$host" "$encoded_pwd"
     case "${PS1:-}" in
         *$'\033]133;A\007'*) ;;
-        *) PS1="\[\033]133;A\007\]${PS1:-}\[\033]133;B\007\]" ;;
+        *) PS1=$'\[\033]133;A\007\]'"${PS1:-}"$'\[\033]133;B\007\]' ;;
     esac
     __termon_in_prompt=0
 }
@@ -140,6 +140,13 @@ __termon_url_encode_path() {
 
 typeset -g __termon_cmd_active=0
 
+__termon_wrap_ps1() {
+    case "${PS1:-}" in
+        *$'\033]133;A\007'*) ;;
+        *) PS1=$'%{\033]133;A\007%}'"${PS1:-}"$'%{\033]133;B\007%}' ;;
+    esac
+}
+
 __termon_precmd() {
     local ec=$?
     if [ "$__termon_cmd_active" = "1" ]; then
@@ -150,6 +157,7 @@ __termon_precmd() {
     local encoded_pwd
     encoded_pwd="$(__termon_url_encode_path "$PWD")"
     printf '\033]7;file://%s%s\007' "$host" "$encoded_pwd"
+    __termon_wrap_ps1
 }
 
 __termon_preexec() {
@@ -164,10 +172,7 @@ if typeset -f add-zsh-hook >/dev/null 2>&1; then
     add-zsh-hook preexec __termon_preexec
 fi
 
-case "${PS1:-}" in
-    *$'\033]133;A\007'*) ;;
-    *) PS1="%{\033]133;A\007%}${PS1:-}%{\033]133;B\007%}" ;;
-esac
+__termon_wrap_ps1
 "#;
 
 const FISH_HOOK_SCRIPT: &str = r#"# Termon non-invasive fish integration (read-only shim; never modifies ~/.config/fish/config.fish)
@@ -605,4 +610,27 @@ fn binary_exists_in_path(binary: &str) -> bool {
         return false;
     };
     std::env::split_paths(&path_var).any(|dir| dir.join(binary).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BASH_INIT_SCRIPT, ZSH_RC_SCRIPT};
+
+    #[test]
+    fn zsh_and_bash_hooks_use_ansi_c_quoting_for_osc133_ps1_escapes() {
+        // Issue #7: zsh does not interpret \033/\007 inside plain double quotes.
+        assert!(
+            ZSH_RC_SCRIPT.contains(r#"PS1=$'%{\033]133;A\007%}'"${PS1:-}"$'%{\033]133;B\007%}'"#),
+            "zsh hook must use ANSI-C quoting ($'...') for OSC 133 PS1 markers"
+        );
+        assert!(
+            !ZSH_RC_SCRIPT.contains(r#"PS1="%{\033]133;A\007%}"#),
+            "zsh hook must not emit literal \\033 inside double quotes"
+        );
+        assert!(
+            BASH_INIT_SCRIPT
+                .contains(r#"PS1=$'\[\033]133;A\007\]'"${PS1:-}"$'\[\033]133;B\007\]'"#),
+            "bash hook must use ANSI-C quoting so the OSC 133 case guard matches on repeat prompts"
+        );
+    }
 }
