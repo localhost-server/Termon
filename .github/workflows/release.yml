@@ -202,7 +202,7 @@ jobs:
           if command -v create-dmg >/dev/null 2>&1 && [ -f "scripts/macos/assets/dmg-background.png" ]; then
             create-dmg \
               --volname "Termon ${VERSION}" \
-              --volicon "${APP_DIR}/Contents/Resources/icon.icns" \
+              --volicon "${APP_DIR}/Contents/Resources/Termon.icns" \
               --background "scripts/macos/assets/dmg-background.png" \
               --window-pos 200 120 \
               --window-size 660 400 \
